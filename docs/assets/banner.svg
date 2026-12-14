@@ -1,67 +1,161 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="FxckPrivicy Guard — Local-First Digital Footprint & Privacy Control Suite">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="FxckPrivicy Guard — Local-First Digital Footprint &amp; Privacy Control Suite">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b0f17"/>
-      <stop offset="55%" stop-color="#111827"/>
-      <stop offset="100%" stop-color="#0d1b24"/>
+      <stop offset="0%" stop-color="#070b12"/>
+      <stop offset="50%" stop-color="#0d1422"/>
+      <stop offset="100%" stop-color="#081a22"/>
     </linearGradient>
-    <radialGradient id="glow1" cx="18%" cy="28%" r="45%">
-      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.22"/>
+    <radialGradient id="glowTeal" cx="16%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#2dd4bf" stop-opacity="0.06"/>
       <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glow2" cx="85%" cy="75%" r="40%">
-      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.16"/>
+    <radialGradient id="glowBlue" cx="88%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.20"/>
+      <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.05"/>
       <stop offset="100%" stop-color="#60a5fa" stop-opacity="0"/>
     </radialGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="55%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#5eead4"/>
+    </linearGradient>
     <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="50%" stop-color="#2dd4bf"/>
       <stop offset="100%" stop-color="#0d9488"/>
     </linearGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.45"/>
+    <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="scanLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#2dd4bf" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#1e293b" stroke-width="1" stroke-opacity="0.4"/>
     </pattern>
+    <clipPath id="cardClip">
+      <rect width="1200" height="360" rx="20"/>
+    </clipPath>
   </defs>
 
-  <rect width="1200" height="320" rx="18" fill="url(#bg)"/>
-  <rect width="1200" height="320" rx="18" fill="url(#grid)"/>
-  <rect width="1200" height="320" rx="18" fill="url(#glow1)"/>
-  <rect width="1200" height="320" rx="18" fill="url(#glow2)"/>
-  <rect x="1" y="1" width="1198" height="318" rx="17" fill="none" stroke="#233044" stroke-width="1.5"/>
+  <g clip-path="url(#cardClip)">
+    <!-- Canvas & Atmospheric Glows -->
+    <rect width="1200" height="360" fill="url(#bg)"/>
+    <rect width="1200" height="360" fill="url(#grid)"/>
+    <rect width="1200" height="360" fill="url(#glowTeal)"/>
+    <rect width="1200" height="360" fill="url(#glowBlue)"/>
 
-  <!-- Left Shield Mark -->
-  <g transform="translate(72, 76)">
-    <rect x="0" y="0" width="144" height="144" rx="28" fill="#131926" stroke="#233044" stroke-width="1.5"/>
-    <path d="M72 24 L114 40 L114 78 C114 103 95 120 72 128 C49 120 30 103 30 78 L30 40 Z" fill="url(#shieldGrad)" fill-opacity="0.16" stroke="url(#shieldGrad)" stroke-width="3.5" stroke-linejoin="round"/>
-    <circle cx="72" cy="69" r="14" fill="none" stroke="#2dd4bf" stroke-width="3"/>
-    <path d="M72 83 L72 98 M64 91 L80 91" stroke="#2dd4bf" stroke-width="3" stroke-linecap="round"/>
-    <circle cx="72" cy="69" r="4" fill="#34d399"/>
-  </g>
+    <!-- Subtle animated top accent shimmer -->
+    <rect x="-300" y="0" width="360" height="2.5" fill="url(#scanLine)">
+      <animate attributeName="x" values="-360;1240" dur="5.5s" repeatCount="indefinite"/>
+    </rect>
 
-  <!-- Title & Tagline -->
-  <g transform="translate(248, 86)">
-    <rect x="0" y="0" width="188" height="26" rx="13" fill="#2dd4bf" fill-opacity="0.14" stroke="#2dd4bf" stroke-opacity="0.45"/>
-    <text x="94" y="17" fill="#2dd4bf" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" letter-spacing="1.2">LOCAL-FIRST RUST SUITE</text>
+    <!-- Right-side Animated Privacy Radar HUD -->
+    <g transform="translate(1032, 168)" opacity="0.92">
+      <circle cx="0" cy="0" r="102" fill="#0d1524" fill-opacity="0.72" stroke="#1e2d44" stroke-width="1.2"/>
+      <circle cx="0" cy="0" r="74" fill="none" stroke="#1e3148" stroke-width="1" stroke-dasharray="4 4"/>
+      <circle cx="0" cy="0" r="46" fill="none" stroke="#1e3148" stroke-width="1"/>
+      <circle cx="0" cy="0" r="18" fill="none" stroke="#2dd4bf" stroke-opacity="0.35" stroke-width="1"/>
+      <line x1="-102" y1="0" x2="102" y2="0" stroke="#1e2d44" stroke-width="1"/>
+      <line x1="0" y1="-102" x2="0" y2="102" stroke="#1e2d44" stroke-width="1"/>
 
-    <text x="0" y="76" fill="#e9f0f8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="48" font-weight="800" letter-spacing="-0.8">FxckPrivicy Guard</text>
-    <text x="0" y="108" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="18" font-weight="400">Discover your digital footprint, inspect data archives, audit breaches &amp; automate broker erasure.</text>
+      <!-- Rotating radar sweep wedge -->
+      <g>
+        <path d="M 0 0 L 0 -98 A 98 98 0 0 1 69 -69 Z" fill="url(#sweepGrad)"/>
+        <line x1="0" y1="0" x2="0" y2="-98" stroke="#2dd4bf" stroke-width="1.6" stroke-opacity="0.85"/>
+        <animateTransform attributeName="transform" type="rotate" from="0 0 0" to="360 0 0" dur="6s" repeatCount="indefinite"/>
+      </g>
 
-    <!-- Feature Pills -->
-    <g transform="translate(0, 132)">
-      <rect x="0" y="0" width="166" height="32" rx="8" fill="#131926" stroke="#233044"/>
-      <circle cx="16" cy="16" r="4" fill="#2dd4bf"/>
-      <text x="28" y="20.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">27k+ OSINT Sites</text>
+      <!-- Radar Blips -->
+      <circle cx="38" cy="-42" r="3.5" fill="#2dd4bf">
+        <animate attributeName="opacity" values="0.2;1;0.2" dur="2.4s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="-54" cy="24" r="3.2" fill="#fbbf24">
+        <animate attributeName="opacity" values="0.2;0.95;0.2" dur="3.1s" begin="0.8s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="48" cy="40" r="3" fill="#34d399">
+        <animate attributeName="opacity" values="0.2;0.9;0.2" dur="2.8s" begin="1.5s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="-26" cy="-58" r="3" fill="#60a5fa">
+        <animate attributeName="opacity" values="0.25;0.95;0.25" dur="2.6s" begin="0.4s" repeatCount="indefinite"/>
+      </circle>
 
-      <rect x="178" y="0" width="184" height="32" rx="8" fill="#131926" stroke="#233044"/>
-      <circle cx="194" cy="16" r="4" fill="#34d399"/>
-      <text x="206" y="20.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">4,000+ Delete Guides</text>
+      <!-- Expanding sonar ring -->
+      <circle cx="0" cy="0" r="16" fill="none" stroke="#2dd4bf" stroke-width="1.4">
+        <animate attributeName="r" values="14;98" dur="3.6s" repeatCount="indefinite"/>
+        <animate attributeName="opacity" values="0.7;0" dur="3.6s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="0" cy="0" r="4.5" fill="#2dd4bf"/>
 
-      <rect x="374" y="0" width="192" height="32" rx="8" fill="#131926" stroke="#233044"/>
-      <circle cx="390" cy="16" r="4" fill="#fbbf24"/>
-      <text x="402" y="20.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">GDPR / CCPA Mailer</text>
+      <!-- HUD Label -->
+      <rect x="-56" y="114" width="112" height="22" rx="11" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="-42" cy="125" r="3.2" fill="#34d399">
+        <animate attributeName="opacity" values="1;0.35;1" dur="1.8s" repeatCount="indefinite"/>
+      </circle>
+      <text x="6" y="129" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="10.5" font-weight="700" text-anchor="middle" letter-spacing="0.7">ZERO TELEMETRY</text>
+    </g>
 
-      <rect x="578" y="0" width="188" height="32" rx="8" fill="#131926" stroke="#233044"/>
-      <circle cx="594" cy="16" r="4" fill="#60a5fa"/>
-      <text x="606" y="20.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Native GUI + JSON CLI</text>
+    <!-- Left Shield Mark -->
+    <g transform="translate(56, 76)">
+      <rect x="0" y="0" width="144" height="144" rx="30" fill="#111927" stroke="#23324a" stroke-width="1.5"/>
+      <!-- Soft pulse ring inside emblem -->
+      <circle cx="72" cy="72" r="46" fill="none" stroke="#2dd4bf" stroke-width="1.2" stroke-opacity="0.35">
+        <animate attributeName="r" values="42;56;42" dur="4s" repeatCount="indefinite"/>
+        <animate attributeName="stroke-opacity" values="0.45;0.1;0.45" dur="4s" repeatCount="indefinite"/>
+      </circle>
+      <path d="M72 22 L114 38 L114 78 C114 104 95 121 72 130 C49 121 30 104 30 78 L30 38 Z" fill="url(#shieldGrad)" fill-opacity="0.16" stroke="url(#shieldGrad)" stroke-width="3.5" stroke-linejoin="round"/>
+      <circle cx="72" cy="69" r="14" fill="none" stroke="#2dd4bf" stroke-width="3"/>
+      <path d="M72 83 L72 99 M64 91 L80 91" stroke="#2dd4bf" stroke-width="3" stroke-linecap="round"/>
+      <circle cx="72" cy="69" r="4.5" fill="#34d399">
+        <animate attributeName="r" values="4;5.5;4" dur="2.2s" repeatCount="indefinite"/>
+      </circle>
+    </g>
+
+    <!-- Hero Typography -->
+    <g transform="translate(232, 64)">
+      <!-- Eyebrow pill -->
+      <rect x="0" y="0" width="292" height="28" rx="14" fill="#2dd4bf" fill-opacity="0.12" stroke="#2dd4bf" stroke-opacity="0.45"/>
+      <circle cx="16" cy="14" r="4" fill="#34d399">
+        <animate attributeName="opacity" values="1;0.3;1" dur="1.8s" repeatCount="indefinite"/>
+      </circle>
+      <text x="30" y="18" fill="#5eead4" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.1">LOCAL-FIRST RUST PRIVACY SUITE</text>
+
+      <!-- Main Title -->
+      <text x="0" y="84" fill="url(#titleGrad)" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="52" font-weight="800" letter-spacing="-1">FxckPrivicy Guard</text>
+
+      <!-- Tagline -->
+      <text x="0" y="118" fill="#cbd5e1" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="17.5" font-weight="500">Audit your digital footprint, inspect personal archives, check breaches</text>
+      <text x="0" y="143" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="17.5" font-weight="400">&amp; automate GDPR / CCPA / DPDP data-broker erasure — 100% on your device.</text>
+    </g>
+
+    <!-- Bottom Capability Pills Strip (full width, zero overlap) -->
+    <g transform="translate(56, 282)">
+      <rect x="0" y="0" width="166" height="36" rx="10" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="18" cy="18" r="4.5" fill="#2dd4bf"/>
+      <text x="32" y="22.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">27,577+ Sites</text>
+
+      <rect x="178" y="0" width="162" height="36" rx="10" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="196" cy="18" r="4.5" fill="#fbbf24"/>
+      <text x="210" y="22.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">1,346 Brokers</text>
+
+      <rect x="352" y="0" width="212" height="36" rx="10" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="370" cy="18" r="4.5" fill="#34d399"/>
+      <text x="384" y="22.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">4,017 Deletion Guides</text>
+
+      <rect x="576" y="0" width="166" height="36" rx="10" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="594" cy="18" r="4.5" fill="#60a5fa"/>
+      <text x="608" y="22.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">50 Authorities</text>
+
+      <rect x="754" y="0" width="222" height="36" rx="10" fill="#131c2e" stroke="#23324a"/>
+      <circle cx="772" cy="18" r="4.5" fill="#a78bfa"/>
+      <text x="786" y="22.5" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">Native GUI + JSON CLI</text>
     </g>
   </g>
+
+  <!-- Crisp Outer Border -->
+  <rect x="1" y="1" width="1198" height="358" rx="19" fill="none" stroke="#23324a" stroke-width="1.5"/>
 </svg>
