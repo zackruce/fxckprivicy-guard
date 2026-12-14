@@ -1,0 +1,452 @@
+[
+  {
+    "country": "Austria",
+    "code": "AT",
+    "region": "European Union / EEA",
+    "authority": "Österreichische Datenschutzbehörde (Austrian Data Protection Authority)",
+    "acronym": "DSB",
+    "law": "GDPR",
+    "website": "https://www.dsb.gv.at"
+  },
+  {
+    "country": "Belgium",
+    "code": "BE",
+    "region": "European Union / EEA",
+    "authority": "Gegevensbeschermingsautoriteit / Autorité de la protection des données",
+    "acronym": "GBA/APD",
+    "law": "GDPR",
+    "website": "https://www.gegevensbeschermingsautoriteit.be"
+  },
+  {
+    "country": "Bulgaria",
+    "code": "BG",
+    "region": "European Union / EEA",
+    "authority": "Commission for Personal Data Protection",
+    "acronym": "CPDP",
+    "law": "GDPR",
+    "website": "https://www.cpdp.bg"
+  },
+  {
+    "country": "Croatia",
+    "code": "HR",
+    "region": "European Union / EEA",
+    "authority": "Agencija za zaštitu osobnih podataka",
+    "acronym": "AZOP",
+    "law": "GDPR",
+    "website": "https://azop.hr"
+  },
+  {
+    "country": "Cyprus",
+    "code": "CY",
+    "region": "European Union / EEA",
+    "authority": "Office of the Commissioner for Personal Data Protection",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://www.gov.cy/dataprotection/"
+  },
+  {
+    "country": "Czech Republic",
+    "code": "CZ",
+    "region": "European Union / EEA",
+    "authority": "Úřad pro ochranu osobních údajů (Office for Personal Data Protection)",
+    "acronym": "ÚOOÚ",
+    "law": "GDPR",
+    "website": "https://www.uoou.gov.cz"
+  },
+  {
+    "country": "Denmark",
+    "code": "DK",
+    "region": "European Union / EEA",
+    "authority": "Datatilsynet",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://www.datatilsynet.dk"
+  },
+  {
+    "country": "Estonia",
+    "code": "EE",
+    "region": "European Union / EEA",
+    "authority": "Andmekaitse Inspektsioon (Data Protection Inspectorate)",
+    "acronym": "AKI",
+    "law": "GDPR",
+    "website": "https://www.aki.ee"
+  },
+  {
+    "country": "Finland",
+    "code": "FI",
+    "region": "European Union / EEA",
+    "authority": "Office of the Data Protection Ombudsman (Tietosuojavaltuutetun toimisto)",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://tietosuoja.fi"
+  },
+  {
+    "country": "France",
+    "code": "FR",
+    "region": "European Union / EEA",
+    "authority": "Commission Nationale de l'Informatique et des Libertés",
+    "acronym": "CNIL",
+    "law": "GDPR",
+    "website": "https://www.cnil.fr"
+  },
+  {
+    "country": "Germany",
+    "code": "DE",
+    "region": "European Union / EEA",
+    "authority": "Die Bundesbeauftragte für den Datenschutz und die Informationsfreiheit",
+    "acronym": "BfDI",
+    "law": "GDPR",
+    "website": "https://www.bfdi.bund.de"
+  },
+  {
+    "country": "Greece",
+    "code": "GR",
+    "region": "European Union / EEA",
+    "authority": "Hellenic Data Protection Authority",
+    "acronym": "HDPA",
+    "law": "GDPR",
+    "website": "https://www.dpa.gr"
+  },
+  {
+    "country": "Hungary",
+    "code": "HU",
+    "region": "European Union / EEA",
+    "authority": "Nemzeti Adatvédelmi és Információszabadság Hatóság",
+    "acronym": "NAIH",
+    "law": "GDPR",
+    "website": "https://www.naih.hu"
+  },
+  {
+    "country": "Ireland",
+    "code": "IE",
+    "region": "European Union / EEA",
+    "authority": "Data Protection Commission",
+    "acronym": "DPC",
+    "law": "GDPR",
+    "website": "https://www.dataprotection.ie"
+  },
+  {
+    "country": "Italy",
+    "code": "IT",
+    "region": "European Union / EEA",
+    "authority": "Garante per la protezione dei dati personali",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://www.garanteprivacy.it"
+  },
+  {
+    "country": "Latvia",
+    "code": "LV",
+    "region": "European Union / EEA",
+    "authority": "Datu valsts inspekcija (Data State Inspectorate)",
+    "acronym": "DVI",
+    "law": "GDPR",
+    "website": "https://www.dvi.gov.lv"
+  },
+  {
+    "country": "Lithuania",
+    "code": "LT",
+    "region": "European Union / EEA",
+    "authority": "Valstybinė duomenų apsaugos inspekcija (State Data Protection Inspectorate)",
+    "acronym": "VDAI",
+    "law": "GDPR",
+    "website": "https://vdai.lrv.lt"
+  },
+  {
+    "country": "Luxembourg",
+    "code": "LU",
+    "region": "European Union / EEA",
+    "authority": "Commission Nationale pour la Protection des Données",
+    "acronym": "CNPD",
+    "law": "GDPR",
+    "website": "https://cnpd.public.lu"
+  },
+  {
+    "country": "Malta",
+    "code": "MT",
+    "region": "European Union / EEA",
+    "authority": "Office of the Information and Data Protection Commissioner",
+    "acronym": "IDPC",
+    "law": "GDPR",
+    "website": "https://idpc.org.mt"
+  },
+  {
+    "country": "Netherlands",
+    "code": "NL",
+    "region": "European Union / EEA",
+    "authority": "Autoriteit Persoonsgegevens",
+    "acronym": "AP",
+    "law": "GDPR",
+    "website": "https://www.autoriteitpersoonsgegevens.nl"
+  },
+  {
+    "country": "Poland",
+    "code": "PL",
+    "region": "European Union / EEA",
+    "authority": "Urząd Ochrony Danych Osobowych",
+    "acronym": "UODO",
+    "law": "GDPR",
+    "website": "https://uodo.gov.pl"
+  },
+  {
+    "country": "Portugal",
+    "code": "PT",
+    "region": "European Union / EEA",
+    "authority": "Comissão Nacional de Proteção de Dados",
+    "acronym": "CNPD",
+    "law": "GDPR",
+    "website": "https://www.cnpd.pt"
+  },
+  {
+    "country": "Romania",
+    "code": "RO",
+    "region": "European Union / EEA",
+    "authority": "Autoritatea Naţională de Supraveghere a Prelucrării Datelor cu Caracter Personal",
+    "acronym": "ANSPDCP",
+    "law": "GDPR",
+    "website": "https://www.dataprotection.ro"
+  },
+  {
+    "country": "Slovakia",
+    "code": "SK",
+    "region": "European Union / EEA",
+    "authority": "Úrad na ochranu osobných údajov Slovenskej republiky",
+    "acronym": "ÚOOÚ",
+    "law": "GDPR",
+    "website": "https://dataprotection.gov.sk"
+  },
+  {
+    "country": "Slovenia",
+    "code": "SI",
+    "region": "European Union / EEA",
+    "authority": "Informacijski pooblaščenec (Information Commissioner)",
+    "acronym": "IP-RS",
+    "law": "GDPR",
+    "website": "https://www.ip-rs.si"
+  },
+  {
+    "country": "Spain",
+    "code": "ES",
+    "region": "European Union / EEA",
+    "authority": "Agencia Española de Protección de Datos",
+    "acronym": "AEPD",
+    "law": "GDPR",
+    "website": "https://www.aepd.es"
+  },
+  {
+    "country": "Sweden",
+    "code": "SE",
+    "region": "European Union / EEA",
+    "authority": "Integritetsskyddsmyndigheten (Authority for Privacy Protection)",
+    "acronym": "IMY",
+    "law": "GDPR",
+    "website": "https://www.imy.se"
+  },
+  {
+    "country": "Iceland",
+    "code": "IS",
+    "region": "European Union / EEA",
+    "authority": "Persónuvernd (Data Protection Authority)",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://island.is/s/personuvernd"
+  },
+  {
+    "country": "Liechtenstein",
+    "code": "LI",
+    "region": "European Union / EEA",
+    "authority": "Datenschutzstelle (Data Protection Authority)",
+    "acronym": "DSS",
+    "law": "GDPR",
+    "website": "https://www.datenschutzstelle.li"
+  },
+  {
+    "country": "Norway",
+    "code": "NO",
+    "region": "European Union / EEA",
+    "authority": "Datatilsynet (Norwegian Data Protection Authority)",
+    "acronym": "",
+    "law": "GDPR",
+    "website": "https://www.datatilsynet.no"
+  },
+  {
+    "country": "United Kingdom",
+    "code": "GB",
+    "region": "United Kingdom",
+    "authority": "Information Commissioner's Office",
+    "acronym": "ICO",
+    "law": "UK GDPR / Data Protection Act 2018",
+    "website": "https://ico.org.uk/make-a-complaint/"
+  },
+  {
+    "country": "United States (federal)",
+    "code": "US",
+    "region": "North America",
+    "authority": "Federal Trade Commission",
+    "acronym": "FTC",
+    "law": "FTC Act §5 (unfair or deceptive practices)",
+    "website": "https://reportfraud.ftc.gov"
+  },
+  {
+    "country": "United States (California)",
+    "code": "US-CA",
+    "region": "North America",
+    "authority": "California Privacy Protection Agency",
+    "acronym": "CPPA",
+    "law": "CCPA / CPRA",
+    "website": "https://cppa.ca.gov/"
+  },
+  {
+    "country": "United States (Colorado)",
+    "code": "US-CO",
+    "region": "North America",
+    "authority": "Colorado Attorney General (Consumer Protection / Colorado Privacy Act)",
+    "acronym": "CO AG",
+    "law": "Colorado Privacy Act (CPA), C.R.S. § 6-1-1301 et seq.",
+    "website": "https://coag.gov/resources/data-privacy/"
+  },
+  {
+    "country": "United States (other states)",
+    "code": "US-OTHER",
+    "region": "North America",
+    "authority": "Your state Attorney General's consumer-protection office",
+    "acronym": "",
+    "law": "State privacy acts (VA, CO, CT, UT, TX, OR, MT, ...)",
+    "website": "https://www.usa.gov/state-attorney-general"
+  },
+  {
+    "country": "Canada",
+    "code": "CA",
+    "region": "North America",
+    "authority": "Office of the Privacy Commissioner of Canada",
+    "acronym": "OPC",
+    "law": "PIPEDA",
+    "website": "https://www.priv.gc.ca/en/report-a-concern/"
+  },
+  {
+    "country": "Switzerland",
+    "code": "CH",
+    "region": "Rest of world",
+    "authority": "Federal Data Protection and Information Commissioner",
+    "acronym": "FDPIC",
+    "law": "revFADP (Federal Act on Data Protection, 2023)",
+    "website": "https://www.edoeb.admin.ch/en"
+  },
+  {
+    "country": "Australia",
+    "code": "AU",
+    "region": "Rest of world",
+    "authority": "Office of the Australian Information Commissioner",
+    "acronym": "OAIC",
+    "law": "Privacy Act 1988",
+    "website": "https://www.oaic.gov.au/privacy/privacy-complaints"
+  },
+  {
+    "country": "New Zealand",
+    "code": "NZ",
+    "region": "Rest of world",
+    "authority": "Office of the Privacy Commissioner",
+    "acronym": "OPC",
+    "law": "Privacy Act 2020",
+    "website": "https://www.privacy.org.nz/your-rights/making-a-complaint-to-the-privacy-commissioner/"
+  },
+  {
+    "country": "Brazil",
+    "code": "BR",
+    "region": "Rest of world",
+    "authority": "Autoridade Nacional de Proteção de Dados",
+    "acronym": "ANPD",
+    "law": "LGPD",
+    "website": "https://www.gov.br/anpd/pt-br"
+  },
+  {
+    "country": "Japan",
+    "code": "JP",
+    "region": "Rest of world",
+    "authority": "Personal Information Protection Commission",
+    "acronym": "PPC",
+    "law": "APPI",
+    "website": "https://www.ppc.go.jp/en/"
+  },
+  {
+    "country": "South Korea",
+    "code": "KR",
+    "region": "Rest of world",
+    "authority": "Personal Information Protection Commission",
+    "acronym": "PIPC",
+    "law": "PIPA",
+    "website": "https://www.pipc.go.kr/eng/"
+  },
+  {
+    "country": "Singapore",
+    "code": "SG",
+    "region": "Rest of world",
+    "authority": "Personal Data Protection Commission",
+    "acronym": "PDPC",
+    "law": "PDPA",
+    "website": "https://www.pdpc.gov.sg/how-we-can-help/lodge-a-complaint"
+  },
+  {
+    "country": "South Africa",
+    "code": "ZA",
+    "region": "Rest of world",
+    "authority": "Information Regulator",
+    "acronym": "",
+    "law": "POPIA",
+    "website": "https://inforegulator.org.za"
+  },
+  {
+    "country": "Argentina",
+    "code": "AR",
+    "region": "Rest of world",
+    "authority": "Agencia de Acceso a la Información Pública",
+    "acronym": "AAIP",
+    "law": "Personal Data Protection Act 25.326",
+    "website": "https://www.argentina.gob.ar/aaip"
+  },
+  {
+    "country": "India",
+    "code": "IN",
+    "region": "Rest of world",
+    "authority": "Data Protection Board of India",
+    "acronym": "DPBI",
+    "law": "Digital Personal Data Protection Act 2023",
+    "website": "https://www.meity.gov.in"
+  },
+  {
+    "country": "Israel",
+    "code": "IL",
+    "region": "Rest of world",
+    "authority": "Privacy Protection Authority",
+    "acronym": "PPA",
+    "law": "Protection of Privacy Law",
+    "website": "https://www.gov.il/en/departments/the_privacy_protection_authority"
+  },
+  {
+    "country": "Kenya",
+    "code": "KE",
+    "region": "Rest of world",
+    "authority": "Office of the Data Protection Commissioner",
+    "acronym": "ODPC",
+    "law": "Data Protection Act 2019",
+    "website": "https://www.odpc.go.ke"
+  },
+  {
+    "country": "Nigeria",
+    "code": "NG",
+    "region": "Rest of world",
+    "authority": "Nigeria Data Protection Commission",
+    "acronym": "NDPC",
+    "law": "Nigeria Data Protection Act 2023",
+    "website": "https://ndpc.gov.ng"
+  },
+  {
+    "country": "Thailand",
+    "code": "TH",
+    "region": "Rest of world",
+    "authority": "Office of the Personal Data Protection Committee",
+    "acronym": "PDPC",
+    "law": "PDPA (B.E. 2562)",
+    "website": "https://www.pdpc.or.th"
+  }
+]

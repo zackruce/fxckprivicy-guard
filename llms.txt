@@ -1,0 +1,41 @@
+# FxckPrivicy Guard
+
+> Local-first Rust desktop app (eframe/egui) and JSON-capable CLI for digital footprint discovery, data-archive inspection, public breach auditing, and GDPR/CCPA/DPDP data-broker erasure.
+
+## Repository
+- Language: Rust (edition 2021)
+- Binary / Crate: `fxckprivicy-guard`
+- License: MIT
+- Entrypoint: `src/main.rs` (GUI when run with no subcommand; CLI when given a subcommand)
+
+## Core Modules
+- `src/models.rs`: `PrivacyVault`, `IdentityProfile`, `Finding`, `BrokerRecord`, `ArchiveSummary`
+- `src/catalog.rs`: Embedded gzipped catalogs (`assets/sites.json.gz`, `assets/deletion_guides.json.gz`, `assets/brokers.json.gz`, `assets/email_checks.json`, `assets/authorities.json`)
+- `src/vault.rs`: Local vault load/save, deduplication (`upsert_finding`), deletion-guide enrichment
+- `src/scanner/username.rs`: Async 27k+ site username scanner with presets, permutations, FP filtering, cancellation
+- `src/scanner/email_breach.rs`: Email registration probes and public breach lookup
+- `src/scanner/dorks.rs`: Personal PII self-audit Google/DuckDuckGo dork generator
+- `src/connectors/archive_viewer.rs`: Local Takeout/Meta/Discord/LinkedIn inspector and password-stripping browser CSV importer
+- `src/connectors/imap_inbox.rs`: Read-only TLS IMAP header scanner for signup emails
+- `src/actions/broker_mailer.rs`: GDPR/CCPA/DPDP erasure letter generator, `mailto:` fallback, SMTP mailer
+- `src/actions/ai_report.rs`: Exposure scoring (0-100), offline action plan, optional BYO OpenAI-compatible AI narrative, MD/HTML/JSON/CSV exporters
+- `src/ui/theme.rs` & `src/ui/app.rs`: Native Dark/Light GUI with Dashboard, Identity & Scan, Vault, Data Explorer, Data Brokers, Search Dorks, and Reports tabs
+
+## CLI Commands (all support `--json` and `--vault <path>`)
+- `fxckprivicy-guard` — Launch native GUI
+- `fxckprivicy-guard scan -u <handle> [--preset quick|standard|risk|forums|full] [--no-nsfw] [--permute]`
+- `fxckprivicy-guard email -a <email>`
+- `fxckprivicy-guard dorks [--name <name>] [--email <email>] [--phone <phone>] [--location <loc>]`
+- `fxckprivicy-guard summary`
+- `fxckprivicy-guard brokers [--region all|us|eu|uk|in|global] [--query <q>] [--limit <n>] [--email-only]`
+- `fxckprivicy-guard guides --query <q> [--limit <n>]`
+- `fxckprivicy-guard report -o <path.(md|html|json|csv)>`
+
+## Build & Test
+- `cargo check --all-targets`
+- `cargo test`
+- `cargo build --release`
+
+## Key Docs
+- `README.md`: Overview, architecture diagram, setup, CLI examples, AI integration
+- `AGENTS.md`: Detailed agent operating instructions and privacy guardrails

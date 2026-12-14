@@ -1,0 +1,245 @@
+[
+  {
+    "name": "Gravatar",
+    "domain": "gravatar.com",
+    "uri_check": "https://gravatar.com/{account}.json",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "displayName",
+    "m_string": "User not found",
+    "m_code": 404,
+    "category": "images",
+    "input_op": "hash-sha256"
+  },
+  {
+    "name": "Adobe",
+    "domain": "auth.services.adobe.com",
+    "uri_check": "https://auth.services.adobe.com/signin/v2/users/accounts",
+    "method": "POST",
+    "body": "{\"username\":\"{account}\",\"usernameType\":\"EMAIL\"}",
+    "headers": {
+      "X-Ims-Clientid": "homepage_milo",
+      "Content-Type": "application/json"
+    },
+    "e_code": 200,
+    "e_string": "authenticationMethods",
+    "m_string": "[]",
+    "m_code": 404,
+    "category": "misc",
+    "input_op": null
+  },
+  {
+    "name": "Duolingo",
+    "domain": "duolingo.com",
+    "uri_check": "https://www.duolingo.com/2017-06-30/users?email={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "username",
+    "m_string": "{\"users\":[]}",
+    "m_code": 404,
+    "category": "hobby",
+    "input_op": null
+  },
+  {
+    "name": "Chess.com",
+    "domain": "chess.com",
+    "uri_check": "https://www.chess.com/callback/email/available?email={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 226,
+    "e_string": "Email In Use",
+    "m_string": "Email Available",
+    "m_code": 404,
+    "category": "gaming",
+    "input_op": null
+  },
+  {
+    "name": "Notion",
+    "domain": "notion.so",
+    "uri_check": "https://www.notion.so/api/v3/getLoginOptions",
+    "method": "POST",
+    "body": "{\"email\":\"{account}\"}",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "e_code": 200,
+    "e_string": "\"hasAccount\":true",
+    "m_string": "\"hasAccount\":false",
+    "m_code": 404,
+    "category": "misc",
+    "input_op": null
+  },
+  {
+    "name": "Spotify",
+    "domain": "spclient.wg.spotify.com",
+    "uri_check": "https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&email={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "\"status\":20",
+    "m_string": "\"status\":1",
+    "m_code": 404,
+    "category": "music",
+    "input_op": null
+  },
+  {
+    "name": "Strava",
+    "domain": "strava.com",
+    "uri_check": "https://www.strava.com/athletes/email_unique?email={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "false",
+    "m_string": "true",
+    "m_code": 404,
+    "category": "music",
+    "input_op": null
+  },
+  {
+    "name": "Twitter",
+    "domain": "api.twitter.com",
+    "uri_check": "https://api.twitter.com/i/users/email_available.json?email={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "\"taken\":true",
+    "m_string": "\"taken\":false",
+    "m_code": 404,
+    "category": "music",
+    "input_op": null
+  },
+  {
+    "name": "NetShoes",
+    "domain": "netshoes.com.br",
+    "uri_check": "https://www.netshoes.com.br/auth/account/exists/{account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "\"exists\":true",
+    "m_string": "\"email\"",
+    "m_code": 404,
+    "category": "shopping",
+    "input_op": null
+  },
+  {
+    "name": "OLX",
+    "domain": "apigw.olx.com.br",
+    "uri_check": "https://apigw.olx.com.br/v0/user/login/check_email",
+    "method": "POST",
+    "body": "{\"email\":\"{account}\"}",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Olx-Team-Key": "5XzjuCgmYE7qMlYpsLZbTvm98ik4CS4a"
+    },
+    "e_code": 200,
+    "e_string": "EMAIL",
+    "m_string": "ACCOUNT_NOT_FOUND",
+    "m_code": 401,
+    "category": "shopping",
+    "input_op": null
+  },
+  {
+    "name": "Milanuncios",
+    "domain": "userprofiles.gw.milanuncios.com",
+    "uri_check": "https://userprofiles.gw.milanuncios.com/api/v2/users",
+    "method": "POST",
+    "body": "{\"name\":\"SAsASA\",\"password\":\"1234561\",\"email\":\"{account}\",\"isConsentApproved\":\"true\",\"sellerType\":\"PRIVATE\",\"role\":\"USER\"}",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "e_code": 409,
+    "e_string": "user-profiles.email-already-exists",
+    "m_string": "user-profiles.invalid-password",
+    "m_code": 400,
+    "category": "shopping",
+    "input_op": null
+  },
+  {
+    "name": "El Mundo",
+    "domain": "seguro.elmundo.es",
+    "uri_check": "https://seguro.elmundo.es/ueregistro/v2/usuarios/registro",
+    "method": "POST",
+    "body": "{\"email\":\"{account}\",\"pass\":\"11\",\"portal\":8,\"aceptaCondicionesLegales\":true,\"aceptaEsMayorDeDieciseis\":true,\"comunicacionesComerciales\":[],\"rid\":null,\"csp\":null,\"urlOrigen\":\"\",\"movil\":\"\",\"aceptaSuscripcionClub\":false,\"pianoTrackingId\":null}",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "e_code": 400,
+    "e_string": "\"codigo\":\"176\"",
+    "m_string": "\"codigo\":\"001\"",
+    "m_code": 404,
+    "category": "shopping",
+    "input_op": null
+  },
+  {
+    "name": "Xvideos",
+    "domain": "xvideos.com",
+    "uri_check": "https://www.xvideos.com/account/checkemail?email={account}",
+    "method": "POST",
+    "body": "email={account}",
+    "headers": null,
+    "e_code": 200,
+    "e_string": "\"result\":false",
+    "m_string": "\"result\":true",
+    "m_code": 404,
+    "category": "xx NSFW xx",
+    "input_op": null
+  },
+  {
+    "name": "Picsart",
+    "domain": "api.picsart.com",
+    "uri_check": "https://api.picsart.com/users/email/existence?email_encoded=0&emails={account}",
+    "method": "GET",
+    "body": null,
+    "headers": null,
+    "e_code": 200,
+    "e_string": "\"response\":[\"",
+    "m_string": "\"registration_flow\"",
+    "m_code": 404,
+    "category": "art",
+    "input_op": null
+  },
+  {
+    "name": "Eventbrite",
+    "domain": "eventbrite.com",
+    "uri_check": "https://www.eventbrite.com/api/v3/users/lookup/",
+    "method": "POST",
+    "body": "{\"email\":\"{account}\",\"source_user_id\":\"\",\"source_provider\":\"\"}",
+    "headers": {
+      "Cookie": "csrftoken={csrftoken_value}",
+      "X-Csrftoken": "{csrftoken_value}",
+      "Referer": "https://www.eventbrite.com/",
+      "Content-Type": "application/json"
+    },
+    "e_code": 200,
+    "e_string": "\"exists\":true",
+    "m_string": "\"exists\":false",
+    "m_code": 404,
+    "category": "social",
+    "input_op": null
+  },
+  {
+    "name": "Imageshack",
+    "domain": "imageshack.com",
+    "uri_check": "https://imageshack.com/rest_api/v2/user",
+    "method": "POST",
+    "body": "email={account}&username=user&password=1&set_cookies=true",
+    "headers": {
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+    },
+    "e_code": 400,
+    "e_string": "\"error_code\":30",
+    "m_string": "\"error_code\":29",
+    "m_code": 404,
+    "category": "images",
+    "input_op": null
+  }
+]

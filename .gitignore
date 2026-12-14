@@ -1,0 +1,27 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Personal local privacy data (NEVER commit!)
+/data/
+*.vault.json
+vault.json
+targets.json
+accounts_inventory.csv
+fpg_report.*
+*_report.html
+*_report.md
+*_report.csv
+*_report.json
+
+# Environment & secrets
+.env
+.env.*
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

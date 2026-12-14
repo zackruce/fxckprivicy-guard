@@ -1,0 +1,33 @@
+[package]
+name = "fxckprivicy-guard"
+version = "0.2.0"
+edition = "2024"
+description = "Local-first personal digital footprint discovery, data-archive explorer, breach audit, and automated data-broker removal suite"
+license = "MIT"
+keywords = ["privacy", "osint", "data-brokers", "gdpr", "ccpa"]
+categories = ["command-line-utilities", "gui"]
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow"] }
+flate2 = "1.1"
+hex = "0.4"
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "native-tls", "tokio1-native-tls", "hostname"] }
+native-tls = "0.2"
+open = "5.4"
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json", "charset", "http2", "gzip"] }
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-native-tls = "0.3"
+url = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

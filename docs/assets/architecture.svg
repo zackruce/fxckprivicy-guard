@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 360" width="1160" height="360" role="img" aria-label="FxckPrivicy Guard Local-First Architecture Diagram">
+  <defs>
+    <linearGradient id="canvas" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0f17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="360" rx="16" fill="url(#canvas)" stroke="#233044" stroke-width="1.5"/>
+
+  <text x="36" y="42" fill="#e9f0f8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="18" font-weight="700">Local-First Privacy Pipeline</text>
+  <text x="36" y="62" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5">All identity profiles, scan results, IMAP headers, and archives stay on your machine. Zero telemetry or cloud backend.</text>
+
+  <!-- Column 1: Inputs -->
+  <g transform="translate(36, 92)">
+    <rect width="230" height="232" rx="12" fill="#131926" stroke="#233044" stroke-width="1.2"/>
+    <text x="16" y="28" fill="#2dd4bf" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1">1. LOCAL INPUTS</text>
+
+    <rect x="14" y="44" width="202" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="67" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Handles, Emails &amp; PII</text>
+
+    <rect x="14" y="92" width="202" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="115" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Browser Password CSVs</text>
+
+    <rect x="14" y="140" width="202" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="163" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Takeout / Meta / Discord</text>
+
+    <rect x="14" y="188" width="202" height="30" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="207" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">Read-only IMAP Headers</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="270" y1="208" x2="314" y2="208" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: Embedded Engines -->
+  <g transform="translate(320, 92)">
+    <rect width="250" height="232" rx="12" fill="#131926" stroke="#233044" stroke-width="1.2"/>
+    <text x="16" y="28" fill="#60a5fa" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1">2. DISCOVERY ENGINES</text>
+
+    <rect x="14" y="44" width="222" height="44" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="63" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Username OSINT Scanner</text>
+    <text x="26" y="79" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11">27k+ sites • FP filter • cancellable</text>
+
+    <rect x="14" y="98" width="222" height="44" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="117" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Email &amp; Breach Probes</text>
+    <text x="26" y="133" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11">Registration checks + public leaks</text>
+
+    <rect x="14" y="152" width="222" height="66" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="172" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Offline Embedded Catalogs</text>
+    <text x="26" y="189" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11">4,000+ deletion guides</text>
+    <text x="26" y="205" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11">Data brokers + PII search dorks</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="574" y1="208" x2="618" y2="208" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Column 3: Local Vault -->
+  <g transform="translate(624, 92)">
+    <rect width="212" height="232" rx="12" fill="#131926" stroke="#2dd4bf" stroke-opacity="0.55" stroke-width="1.5"/>
+    <text x="16" y="28" fill="#34d399" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1">3. LOCAL VAULT</text>
+
+    <rect x="14" y="48" width="184" height="58" rx="8" fill="#182030" stroke="#2dd4bf" stroke-opacity="0.35"/>
+    <text x="26" y="70" fill="#e9f0f8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700">data/vault.json</text>
+    <text x="26" y="90" fill="#8b9ab2" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11">Deduplicated &amp; enriched</text>
+
+    <text x="20" y="132" fill="#cbd5e1" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">• Exposure score (0–100)</text>
+    <text x="20" y="156" fill="#cbd5e1" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">• Keep / Delete / Ignore</text>
+    <text x="20" y="180" fill="#cbd5e1" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">• Broker status tracking</text>
+    <text x="20" y="204" fill="#cbd5e1" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">• Passwords stripped</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="840" y1="208" x2="884" y2="208" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Column 4: Actions & Outputs -->
+  <g transform="translate(890, 92)">
+    <rect width="234" height="232" rx="12" fill="#131926" stroke="#233044" stroke-width="1.2"/>
+    <text x="16" y="28" fill="#fbbf24" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1">4. ACTION &amp; OUTPUTS</text>
+
+    <rect x="14" y="44" width="206" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="67" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">Native Dark/Light GUI</text>
+
+    <rect x="14" y="92" width="206" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="115" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">SMTP / Mailto Erasure</text>
+
+    <rect x="14" y="140" width="206" height="38" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="163" fill="#e2e8f0" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">MD / HTML / JSON / CSV</text>
+
+    <rect x="14" y="188" width="206" height="30" rx="8" fill="#182030" stroke="#2b3952"/>
+    <text x="26" y="207" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12">Offline + BYO AI Audit</text>
+  </g>
+</svg>
