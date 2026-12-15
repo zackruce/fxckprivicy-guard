@@ -83,7 +83,20 @@ pub fn save_vault(path: &Path, vault: &PrivacyVault) -> anyhow::Result<()> {
         }
     }
     let json = serde_json::to_string_pretty(vault)?;
-    fs::write(path, json)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, &json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 

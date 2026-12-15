@@ -122,7 +122,7 @@ pub fn render_csv_findings(findings: &[&Finding]) -> String {
         let escaped: Vec<String> = row
             .iter()
             .map(|c| {
-                if c.contains(',') || c.contains('"') || c.contains('\n') {
+                if c.contains(',') || c.contains('"') || c.contains('\n') || c.contains('\r') {
                     format!("\"{}\"", c.replace('"', "\"\""))
                 } else {
                     (*c).to_string()
@@ -264,21 +264,19 @@ pub fn render_html_report(vault: &PrivacyVault) -> String {
             Confidence::Medium => "badge-med",
             _ => "badge-low",
         };
-        let del = if f.deletion_url.is_empty() {
-            "<span class=\"muted\">-</span>".to_string()
-        } else {
-            format!(
-                "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">Delete</a>",
-                html_escape(&f.deletion_url)
-            )
+        let del = match safe_http_href(&f.deletion_url) {
+            None => "<span class=\"muted\">-</span>".to_string(),
+            Some(href) => format!(
+                "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Delete</a>",
+                html_escape(href)
+            ),
         };
-        let prof = if f.url.is_empty() {
-            "<span class=\"muted\">-</span>".to_string()
-        } else {
-            format!(
-                "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener\">Open</a>",
-                html_escape(&f.url)
-            )
+        let prof = match safe_http_href(&f.url) {
+            None => "<span class=\"muted\">-</span>".to_string(),
+            Some(href) => format!(
+                "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a>",
+                html_escape(href)
+            ),
         };
         rows_html.push_str(&format!(
             "<tr><td><span class=\"badge {conf_cls}\">{}</span></td><td>{}</td><td><code>{}</code></td><td><strong>{}</strong><div class=\"muted small\">{}</div></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
@@ -395,11 +393,21 @@ function filterRows() {{
     )
 }
 
+fn safe_http_href(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[derive(Serialize)]
@@ -582,6 +590,30 @@ mod tests {
         let html = render_html_report(&vault);
         assert!(html.contains("FxckPrivicy Guard"));
         assert!(html.contains("filterRows"));
+
+        // Verify javascript: URLs are stripped from exported HTML links
+        vault.findings.push(Finding {
+            id: "xss:evil:u".into(),
+            kind: FindingKind::WebTrace,
+            identifier: "u".into(),
+            platform: "Evil".into(),
+            domain: "evil.test".into(),
+            url: "javascript:alert(1)".into(),
+            sources: vec!["test".into()],
+            metadata: String::new(),
+            confidence: Confidence::Low,
+            is_nsfw: false,
+            deletion_url: "javascript:alert(2)".into(),
+            export_url: String::new(),
+            deactivate_url: String::new(),
+            difficulty: "unknown".into(),
+            deletion_notes: String::new(),
+            decision: Decision::Pending,
+            status: ItemStatus::Open,
+            discovered_at: "2026-12-15".into(),
+        });
+        let html_xss = render_html_report(&vault);
+        assert!(!html_xss.contains("javascript:alert"));
 
         let json = render_json_report(&vault);
         assert!(json.contains("\"generator\": \"FxckPrivicy Guard\""));

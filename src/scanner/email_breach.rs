@@ -130,10 +130,16 @@ pub async fn run_email_and_breach_scan(catalog: &Catalog, emails: &[String]) -> 
             }
         }
 
-        // 2. XposedOrNot public breach analytics
-        let analytics_url = format!("https://api.xposedornot.com/v1/breach-analytics?email={email}");
+        // 2. XposedOrNot public breach analytics (URL-encode email so '+' tags stay intact)
+        let analytics_url = url::Url::parse_with_params(
+            "https://api.xposedornot.com/v1/breach-analytics",
+            &[("email", email)],
+        )
+        .map(|u| u.to_string())
+        .unwrap_or_default();
         let mut got_analytics = false;
-        if let Ok(resp) = client.get(&analytics_url).send().await {
+        if !analytics_url.is_empty() {
+            if let Ok(resp) = client.get(&analytics_url).send().await {
             if resp.status().is_success() {
                 if let Ok(data) = resp.json::<XonAnalyticsResponse>().await {
                     if let Some(exp) = data.exposed_breaches {
@@ -181,11 +187,16 @@ pub async fn run_email_and_breach_scan(catalog: &Catalog, emails: &[String]) -> 
                     }
                 }
             }
+            }
         }
 
         if !got_analytics {
-            let check_url = format!("https://api.xposedornot.com/v1/check-email/{email}");
-            if let Ok(resp) = client.get(&check_url).send().await {
+            let mut check_url = url::Url::parse("https://api.xposedornot.com/v1/check-email/")
+                .expect("valid base url");
+            if let Ok(mut segs) = check_url.path_segments_mut() {
+                segs.pop_if_empty().push(email);
+            }
+            if let Ok(resp) = client.get(check_url).send().await {
                 if resp.status().is_success() {
                     if let Ok(data) = resp.json::<XonCheckResponse>().await {
                         if let Some(lists) = data.breaches {

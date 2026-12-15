@@ -5,9 +5,14 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_native_tls::TlsConnector;
+
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
@@ -16,7 +21,9 @@ async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
     let mut lines = Vec::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
+        let n = timeout(IMAP_IO_TIMEOUT, reader.read_line(&mut line))
+            .await
+            .context("IMAP read timed out")??;
         if n == 0 {
             break;
         }
@@ -31,12 +38,14 @@ async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
 }
 
 fn quote_imap(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let sanitized: String = s.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect();
+    let escaped = sanitized.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 
 fn extract_email_domain(from_header: &str) -> Option<(String, String)> {
-    let re = Regex::new(r"[\w.+\-]+@([\w.\-]+\.[a-zA-Z]{2,})").ok()?;
+    static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EMAIL_RE.get_or_init(|| Regex::new(r"[\w.+\-]+@([\w.\-]+\.[a-zA-Z]{2,})").unwrap());
     let cap = re.captures(from_header)?;
     let full = cap.get(0)?.as_str().to_lowercase();
     let dom = cap.get(1)?.as_str().to_lowercase();
@@ -55,13 +64,14 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
     }
 
     let addr = format!("{}:{}", cfg.host.trim(), cfg.port);
-    let tcp = TcpStream::connect(&addr)
+    let tcp = timeout(IMAP_IO_TIMEOUT, TcpStream::connect(&addr))
         .await
+        .with_context(|| format!("Timed out connecting to {addr}"))?
         .with_context(|| format!("Failed connecting to {addr}"))?;
     let tls_cx = TlsConnector::from(native_tls::TlsConnector::new()?);
-    let tls_stream = tls_cx
-        .connect(cfg.host.trim(), tcp)
+    let tls_stream = timeout(IMAP_IO_TIMEOUT, tls_cx.connect(cfg.host.trim(), tcp))
         .await
+        .context("TLS handshake with IMAP server timed out")?
         .with_context(|| "TLS handshake with IMAP server failed")?;
 
     let (read_half, mut write_half) = tokio::io::split(tls_stream);
@@ -69,7 +79,9 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
 
     // Read server greeting
     let mut greeting = String::new();
-    reader.read_line(&mut greeting).await?;
+    timeout(IMAP_IO_TIMEOUT, reader.read_line(&mut greeting))
+        .await
+        .context("IMAP greeting timed out")??;
 
     // Login
     let login_cmd = format!(
@@ -187,4 +199,22 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
 
     let _ = write_half.write_all(b"A999 LOGOUT\r\n").await;
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_imap_strips_crlf_and_escapes_quotes() {
+        assert_eq!(quote_imap("user\r\nA002 DELETE INBOX"), "\"userA002 DELETE INBOX\"");
+        assert_eq!(quote_imap("pa\"ss\\wd"), "\"pa\\\"ss\\\\wd\"");
+    }
+
+    #[test]
+    fn extract_email_domain_parses_root_domain() {
+        let (addr, root) = extract_email_domain("Team <no-reply@mail.github.com>").unwrap();
+        assert_eq!(addr, "no-reply@mail.github.com");
+        assert_eq!(root, "github.com");
+    }
 }

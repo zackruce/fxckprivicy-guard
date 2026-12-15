@@ -193,7 +193,11 @@ pub fn inspect_data_archive(path: &Path) -> Result<ArchiveSummary> {
         anyhow::bail!("Path does not exist: {}", path.display());
     }
 
+    const MAX_ARCHIVE_FILE_BYTES: u64 = 25 * 1024 * 1024;
     for f in files.iter().take(120) {
+        if fs::metadata(f).map(|m| m.len()).unwrap_or(0) > MAX_ARCHIVE_FILE_BYTES {
+            continue;
+        }
         let ext = f
             .extension()
             .and_then(|e| e.to_str())
