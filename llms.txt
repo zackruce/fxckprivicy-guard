@@ -3,7 +3,7 @@
 > Local-first Rust desktop app (eframe/egui) and JSON-capable CLI for digital footprint discovery, data-archive inspection, public breach auditing, and GDPR/CCPA/DPDP data-broker erasure.
 
 ## Repository
-- Language: Rust (edition 2021)
+- Language: Rust (edition 2024)
 - Binary / Crate: `fxckprivicy-guard`
 - License: MIT
 - Entrypoint: `src/main.rs` (GUI when run with no subcommand; CLI when given a subcommand)

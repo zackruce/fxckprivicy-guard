@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/zackruce/fxckprivicy-guard/actions/workflows/ci.yml"><img src="https://github.com/zackruce/fxckprivicy-guard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/version-v0.2.0-0d9488?style=flat" alt="Version v0.2.0" />
-  <img src="https://img.shields.io/badge/Rust-2021-f97316?logo=rust&logoColor=white" alt="Rust 2021" />
+  <img src="https://img.shields.io/badge/Rust-2024-f97316?logo=rust&logoColor=white" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-2dd4bf" alt="eframe / egui" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-34d399" alt="100% Local-First" />
   <img src="https://img.shields.io/badge/Telemetry-Zero-10b981" alt="Zero Telemetry" />
@@ -118,7 +118,7 @@ FxckPrivicy Guard is engineered from the ground up to work seamlessly with AI as
 ## 2-Minute Quickstart
 
 ### Prerequisites
-- [Rust toolchain](https://rustup.rs/) (stable, edition 2021)
+- [Rust toolchain](https://rustup.rs/) (stable, edition 2024)
 - **Linux only**: `sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev pkg-config`
 
 ### Launch the Native Desktop App
@@ -204,6 +204,20 @@ cargo test
 # Build optimized release binary
 cargo build --release
 ```
+
+</details>
+
+<details>
+<summary><strong>FAQ: Local Data-Broker Removal, Offline Archive Inspection &amp; Privacy</strong></summary>
+
+- **How does FxckPrivicy Guard compare to cloud data-broker removal services (DeleteMe, Incogni, Optery)?**  
+  FxckPrivicy Guard is a free, open-source (MIT), local-first desktop app and CLI. Instead of uploading your full name, address, phone number, and email to a third-party SaaS, everything runs locally on your machine with **1,346 embedded data brokers**, **50 data protection authorities**, and pre-filled **GDPR / CCPA / DPDP** erasure letters sent via your own SMTP or `mailto:`.
+- **Can I inspect Google Takeout, Discord, Meta, and LinkedIn data exports offline?**  
+  Yes. The **Inbox &amp; Archive Explorer** parses local **Google Takeout**, **Discord**, **Meta**, and **LinkedIn** export folders directly on disk—no files are ever uploaded.
+- **Can I generate AI privacy audits with zero cloud API calls?**  
+  Yes. You get a **100% offline deterministic action plan** out of the box, and you can optionally connect the **AI Report &amp; Export** tab to a local **Ollama** (`http://localhost:11434/v1/chat/completions`) or **LM Studio** (`http://localhost:1234/v1/chat/completions`) server so your audit stays completely offline.
+- **Is it safe to import browser password CSV exports (Chrome, Edge, Firefox, Bitwarden)?**  
+  Yes. During CSV import, password columns are **stripped immediately in memory** and never written to `data/vault.json`—only domains and usernames/emails are kept so you can map and close forgotten accounts.
 
 </details>
 
