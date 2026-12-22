@@ -1,32 +1,40 @@
 use crate::actions::ai_report::{
     compute_risk_summary, generate_byo_ai_narrative, generate_offline_ai_summary,
     render_csv_findings, render_html_report, render_json_report, render_markdown_report,
+    RiskSummary,
 };
 use crate::actions::broker_mailer::{build_erasure_email, build_mailto_url, send_erasure_email};
-use crate::catalog::{BrokerInfo, Catalog};
+use crate::catalog::Catalog;
 use crate::connectors::archive_viewer::{import_browser_passwords_csv, inspect_data_archive};
 use crate::connectors::imap_inbox::scan_imap_signups;
 use crate::models::{
     BrokerRecord, BrokerStatus, Confidence, Decision, Finding, FindingKind, ItemStatus,
     PrivacyVault,
 };
-use crate::scanner::dorks::{generate_dorks, search_removal_tools};
+use crate::scanner::dorks::{generate_dorks, search_removal_tools, PrivacyDork};
 use crate::scanner::email_breach::run_email_and_breach_scan;
 use crate::scanner::username::{
-    run_username_scan, select_sites, ScanPreset, UsernameScanOptions,
+    count_selected_sites, run_username_scan, ScanPreset, UsernameScanOptions,
 };
 use crate::ui::theme::{
     accent_button, apply_theme, card_frame, danger_button, pill, section_header, subcard_frame,
     Palette,
 };
+use crate::url_guard::validate_external_url;
 use crate::vault::{save_vault, upsert_finding};
 use chrono::Utc;
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
+
+const VAULT_ROW_HEIGHT: f32 = 104.0;
+const BROKER_ROW_HEIGHT: f32 = 82.0;
+const NARRATIVE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -62,6 +70,407 @@ impl VaultSort {
 enum ReportPreviewMode {
     Markdown,
     Json,
+}
+
+fn difficulty_rank(difficulty: &str) -> u8 {
+    match difficulty.trim().to_ascii_lowercase().as_str() {
+        "easy" => 0,
+        "medium" => 1,
+        "hard" => 2,
+        "limited" => 3,
+        "impossible" => 4,
+        _ => 5,
+    }
+}
+
+fn finding_kind_index(kind: &FindingKind) -> usize {
+    match kind {
+        FindingKind::Username => 0,
+        FindingKind::Email => 1,
+        FindingKind::Breach => 2,
+        FindingKind::InboxSignup => 3,
+        FindingKind::WebTrace => 4,
+        FindingKind::ArchiveAccount => 5,
+    }
+}
+
+struct FindingSearchKey {
+    platform_low: String,
+    domain_low: String,
+    identifier_low: String,
+    metadata_low: String,
+    difficulty_rank: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VaultFilterKey {
+    vault_version: u64,
+    search_low: String,
+    filter_conf: Option<Confidence>,
+    filter_kind: Option<FindingKind>,
+    filter_decision: Option<Decision>,
+    filter_status: Option<ItemStatus>,
+    vault_sort: VaultSort,
+    hide_false_positives: bool,
+    only_open_items: bool,
+}
+
+struct BrokerSearchKey {
+    region_low: String,
+    name_low: String,
+    category_low: String,
+    email_low: String,
+    has_email: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrokerFilterKey {
+    search_low: String,
+    region: String,
+    email_only: bool,
+}
+
+struct UiViewCache {
+    site_count_key: Option<(ScanPreset, bool)>,
+    site_count: usize,
+
+    metrics_version: Option<u64>,
+    risk_summary: RiskSummary,
+    kind_counts: [usize; 6],
+    valid_findings_total: usize,
+
+    vault_keys_version: Option<u64>,
+    vault_keys: Vec<FindingSearchKey>,
+    vault_filter_key: Option<VaultFilterKey>,
+    vault_filtered: Vec<usize>,
+
+    broker_keys: Vec<BrokerSearchKey>,
+    broker_id_to_idx: HashMap<String, usize>,
+    broker_filter_key: Option<BrokerFilterKey>,
+    broker_filtered: Vec<usize>,
+
+    erasure_preview_key: Option<(String, u64, String)>,
+    erasure_preview: Option<(String, String)>,
+
+    dorks_version: Option<u64>,
+    dorks: Vec<PrivacyDork>,
+
+    report_key: Option<(u64, u64, ReportPreviewMode)>,
+    report_text: String,
+    narrative_dirty_since: Option<Instant>,
+}
+
+impl UiViewCache {
+    fn new(catalog: &Catalog) -> Self {
+        let mut broker_keys = Vec::with_capacity(catalog.brokers.len());
+        let mut broker_id_to_idx = HashMap::with_capacity(catalog.brokers.len());
+        for (idx, b) in catalog.brokers.iter().enumerate() {
+            broker_id_to_idx.insert(b.id.clone(), idx);
+            broker_keys.push(BrokerSearchKey {
+                region_low: b.region.to_lowercase(),
+                name_low: b.name.to_lowercase(),
+                category_low: b.category.to_lowercase(),
+                email_low: b.email.to_lowercase(),
+                has_email: !b.email.trim().is_empty(),
+            });
+        }
+
+        Self {
+            site_count_key: None,
+            site_count: 0,
+            metrics_version: None,
+            risk_summary: compute_risk_summary(&PrivacyVault::default()),
+            kind_counts: [0; 6],
+            valid_findings_total: 1,
+            vault_keys_version: None,
+            vault_keys: Vec::new(),
+            vault_filter_key: None,
+            vault_filtered: Vec::new(),
+            broker_keys,
+            broker_id_to_idx,
+            broker_filter_key: None,
+            broker_filtered: Vec::new(),
+            erasure_preview_key: None,
+            erasure_preview: None,
+            dorks_version: None,
+            dorks: Vec::new(),
+            report_key: None,
+            report_text: String::new(),
+            narrative_dirty_since: None,
+        }
+    }
+
+    fn estimated_site_count(&mut self, catalog: &Catalog, opts: &UsernameScanOptions) -> usize {
+        let key = (opts.preset, opts.include_nsfw);
+        if self.site_count_key != Some(key) {
+            self.site_count = count_selected_sites(catalog, opts);
+            self.site_count_key = Some(key);
+        }
+        self.site_count
+    }
+
+    fn ensure_vault_metrics(&mut self, vault: &PrivacyVault, vault_version: u64) {
+        if self.metrics_version == Some(vault_version) {
+            return;
+        }
+        self.risk_summary = compute_risk_summary(vault);
+        let mut counts = [0usize; 6];
+        let mut valid_total = 0usize;
+        for f in &vault.findings {
+            if f.confidence != Confidence::FalsePositive {
+                valid_total += 1;
+                counts[finding_kind_index(&f.kind)] += 1;
+            }
+        }
+        self.kind_counts = counts;
+        self.valid_findings_total = valid_total.max(1);
+        self.metrics_version = Some(vault_version);
+    }
+
+    fn ensure_vault_keys(&mut self, findings: &[Finding], vault_version: u64) {
+        if self.vault_keys_version == Some(vault_version) {
+            return;
+        }
+        self.vault_keys.clear();
+        self.vault_keys.reserve(findings.len());
+        for f in findings {
+            self.vault_keys.push(FindingSearchKey {
+                platform_low: f.platform.to_lowercase(),
+                domain_low: f.domain.to_lowercase(),
+                identifier_low: f.identifier.to_lowercase(),
+                metadata_low: f.metadata.to_lowercase(),
+                difficulty_rank: difficulty_rank(&f.difficulty),
+            });
+        }
+        self.vault_keys_version = Some(vault_version);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_vault_filtered(
+        &mut self,
+        findings: &[Finding],
+        vault_version: u64,
+        search: &str,
+        filter_conf: &Option<Confidence>,
+        filter_kind: &Option<FindingKind>,
+        filter_decision: &Option<Decision>,
+        filter_status: &Option<ItemStatus>,
+        vault_sort: VaultSort,
+        hide_false_positives: bool,
+        only_open_items: bool,
+    ) -> &[usize] {
+        let search_low = search.to_lowercase();
+        let key = VaultFilterKey {
+            vault_version,
+            search_low: search_low.clone(),
+            filter_conf: filter_conf.clone(),
+            filter_kind: filter_kind.clone(),
+            filter_decision: filter_decision.clone(),
+            filter_status: filter_status.clone(),
+            vault_sort,
+            hide_false_positives,
+            only_open_items,
+        };
+        if self.vault_filter_key.as_ref() == Some(&key) {
+            return &self.vault_filtered;
+        }
+
+        self.ensure_vault_keys(findings, vault_version);
+
+        let keys = &self.vault_keys;
+        let mut indices: Vec<usize> = findings
+            .iter()
+            .enumerate()
+            .filter(|&(idx, f)| {
+                if hide_false_positives && f.confidence == Confidence::FalsePositive {
+                    return false;
+                }
+                if only_open_items && f.status != ItemStatus::Open {
+                    return false;
+                }
+                if let Some(c) = filter_conf
+                    && &f.confidence != c
+                {
+                    return false;
+                }
+                if let Some(k) = filter_kind
+                    && &f.kind != k
+                {
+                    return false;
+                }
+                if let Some(d) = filter_decision
+                    && &f.decision != d
+                {
+                    return false;
+                }
+                if let Some(s) = filter_status
+                    && &f.status != s
+                {
+                    return false;
+                }
+                if !search_low.is_empty() {
+                    let sk = &keys[idx];
+                    let hit = sk.platform_low.contains(&search_low)
+                        || sk.domain_low.contains(&search_low)
+                        || sk.identifier_low.contains(&search_low)
+                        || sk.metadata_low.contains(&search_low);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        match vault_sort {
+            VaultSort::Confidence => {
+                indices.sort_by(|&a, &b| {
+                    findings[a]
+                        .confidence
+                        .cmp(&findings[b].confidence)
+                        .then_with(|| keys[a].platform_low.cmp(&keys[b].platform_low))
+                });
+            }
+            VaultSort::PlatformAsc => {
+                indices.sort_by(|&a, &b| keys[a].platform_low.cmp(&keys[b].platform_low));
+            }
+            VaultSort::Difficulty => {
+                indices.sort_by(|&a, &b| {
+                    keys[a]
+                        .difficulty_rank
+                        .cmp(&keys[b].difficulty_rank)
+                        .then_with(|| keys[a].platform_low.cmp(&keys[b].platform_low))
+                });
+            }
+            VaultSort::Status => {
+                indices.sort_by(|&a, &b| {
+                    findings[a]
+                        .status
+                        .label()
+                        .cmp(findings[b].status.label())
+                        .then_with(|| keys[a].platform_low.cmp(&keys[b].platform_low))
+                });
+            }
+        }
+
+        self.vault_filtered = indices;
+        self.vault_filter_key = Some(key);
+        &self.vault_filtered
+    }
+
+    fn ensure_brokers_filtered(
+        &mut self,
+        search: &str,
+        region: &str,
+        email_only: bool,
+    ) -> &[usize] {
+        let search_low = search.to_lowercase();
+        let key = BrokerFilterKey {
+            search_low: search_low.clone(),
+            region: region.to_string(),
+            email_only,
+        };
+        if self.broker_filter_key.as_ref() == Some(&key) {
+            return &self.broker_filtered;
+        }
+
+        self.broker_filtered = self
+            .broker_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, bk)| {
+                if email_only && !bk.has_email {
+                    return false;
+                }
+                if region != "all" && bk.region_low != region {
+                    return false;
+                }
+                if !search_low.is_empty()
+                    && !bk.name_low.contains(&search_low)
+                    && !bk.category_low.contains(&search_low)
+                    && !bk.email_low.contains(&search_low)
+                {
+                    return false;
+                }
+                true
+            })
+            .take(150)
+            .map(|(idx, _)| idx)
+            .collect();
+        self.broker_filter_key = Some(key);
+        &self.broker_filtered
+    }
+
+    fn ensure_erasure_preview(
+        &mut self,
+        catalog: &Catalog,
+        selected_broker_id: Option<&str>,
+        vault: &PrivacyVault,
+        identity_version: u64,
+    ) -> Option<&(String, String)> {
+        let bid = selected_broker_id?;
+        let key = (
+            bid.to_string(),
+            identity_version,
+            vault.smtp.username.clone(),
+        );
+        if self.erasure_preview_key.as_ref() != Some(&key) {
+            self.erasure_preview = self.broker_id_to_idx.get(bid).map(|&idx| {
+                build_erasure_email(&catalog.brokers[idx], &vault.identity, &vault.smtp.username)
+            });
+            self.erasure_preview_key = Some(key);
+        }
+        self.erasure_preview.as_ref()
+    }
+
+    fn ensure_dorks(&mut self, vault: &PrivacyVault, identity_version: u64) -> &[PrivacyDork] {
+        if self.dorks_version != Some(identity_version) {
+            self.dorks = generate_dorks(&vault.identity);
+            self.dorks_version = Some(identity_version);
+        }
+        &self.dorks
+    }
+
+    fn mark_narrative_typing(&mut self, now: Instant) {
+        self.narrative_dirty_since = Some(now);
+    }
+
+    fn ensure_report_preview(
+        &mut self,
+        vault: &PrivacyVault,
+        vault_version: u64,
+        narrative_version: u64,
+        mode: ReportPreviewMode,
+        now: Instant,
+    ) -> (&str, Option<Duration>) {
+        let target = (vault_version, narrative_version, mode);
+        if self.report_key == Some(target) {
+            return (&self.report_text, None);
+        }
+
+        // Only debounce when exclusively narrative_version changed during active typing
+        let only_narrative_changed = self
+            .report_key
+            .is_some_and(|(vv, _nv, m)| vv == vault_version && m == mode);
+
+        if only_narrative_changed
+            && let Some(since) = self.narrative_dirty_since
+        {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed < NARRATIVE_DEBOUNCE {
+                return (&self.report_text, Some(NARRATIVE_DEBOUNCE - elapsed));
+            }
+        }
+
+        self.report_text = match mode {
+            ReportPreviewMode::Markdown => render_markdown_report(vault),
+            ReportPreviewMode::Json => render_json_report(vault),
+        };
+        self.report_key = Some(target);
+        self.narrative_dirty_since = None;
+        (&self.report_text, None)
+    }
 }
 
 enum WorkerMsg {
@@ -121,6 +530,12 @@ pub struct GuardApp {
 
     // Report preview mode
     report_preview: ReportPreviewMode,
+
+    // Monotonic revision counters & derived view cache
+    vault_version: u64,
+    identity_version: u64,
+    narrative_version: u64,
+    cache: UiViewCache,
 }
 
 impl GuardApp {
@@ -133,6 +548,7 @@ impl GuardApp {
     ) -> Self {
         let dark_mode = true;
         let palette = apply_theme(&cc.egui_ctx, dark_mode);
+        let cache = UiViewCache::new(&catalog);
 
         let (tx, rx) = mpsc::channel();
         Self {
@@ -173,6 +589,35 @@ impl GuardApp {
             selected_archive_idx: 0,
             archive_filter: String::new(),
             report_preview: ReportPreviewMode::Markdown,
+            vault_version: 1,
+            identity_version: 1,
+            narrative_version: 1,
+            cache,
+        }
+    }
+
+    fn bump_vault(&mut self) {
+        self.vault_version = self.vault_version.wrapping_add(1);
+    }
+
+    fn bump_identity(&mut self) {
+        self.identity_version = self.identity_version.wrapping_add(1);
+    }
+
+    fn bump_narrative(&mut self) {
+        self.narrative_version = self.narrative_version.wrapping_add(1);
+    }
+
+    fn open_external_url(&mut self, raw: &str, allow_mailto: bool) {
+        match validate_external_url(raw, allow_mailto) {
+            Ok(valid) => {
+                if let Err(e) = open::that(&valid) {
+                    self.set_toast(format!("Failed to open link: {e}"), true);
+                }
+            }
+            Err(reason) => {
+                self.set_toast(format!("Blocked unsafe URL: {reason}"), true);
+            }
         }
     }
 
@@ -233,6 +678,7 @@ impl GuardApp {
                     for f in items {
                         upsert_finding(&mut self.vault, f);
                     }
+                    self.bump_vault();
                     self.busy = false;
                     self.active_job.clear();
                     self.progress = (0, 0);
@@ -250,6 +696,7 @@ impl GuardApp {
                     for f in items {
                         upsert_finding(&mut self.vault, f);
                     }
+                    self.bump_vault();
                     self.busy = false;
                     self.active_job.clear();
                     let status_msg = format!("Email & breach scan complete: {count} items merged.");
@@ -266,6 +713,7 @@ impl GuardApp {
                             for f in items {
                                 upsert_finding(&mut self.vault, f);
                             }
+                            self.bump_vault();
                             let msg = format!("IMAP read-only scan discovered {count} signup domains.");
                             self.push_log(&msg);
                             self.set_toast(msg, false);
@@ -291,6 +739,7 @@ impl GuardApp {
                                     notes: "Erasure email dispatched".to_string(),
                                 },
                             );
+                            self.bump_vault();
                             let msg = format!("Sent erasure request to broker: {bid}");
                             self.push_log(&msg);
                             self.set_toast(msg, false);
@@ -311,6 +760,8 @@ impl GuardApp {
                     match res {
                         Ok(text) => {
                             self.vault.ai_narrative = text;
+                            self.cache.narrative_dirty_since = None;
+                            self.bump_narrative();
                             self.push_log("AI privacy report updated.");
                             self.set_toast("AI privacy report updated.", false);
                             self.persist();
@@ -395,7 +846,8 @@ impl GuardApp {
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let risk = compute_risk_summary(&self.vault);
+        self.cache.ensure_vault_metrics(&self.vault, self.vault_version);
+        let open_total = self.cache.risk_summary.open_total;
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -434,7 +886,7 @@ impl GuardApp {
         let nav_items: [(Tab, &str, &str, Option<usize>); 7] = [
             (Tab::Dashboard, "Dashboard", "1", None),
             (Tab::IdentityScan, "Identity & Scan", "2", None),
-            (Tab::FootprintVault, "Footprint Vault", "3", Some(risk.open_total)),
+            (Tab::FootprintVault, "Footprint Vault", "3", Some(open_total)),
             (Tab::DataExplorer, "Inbox & Archives", "4", Some(self.vault.archives.len())),
             (Tab::DataBrokers, "Data Brokers", "5", Some(self.vault.broker_records.len())),
             (Tab::DorksRemoval, "Dorks & Removal", "6", None),
@@ -585,7 +1037,10 @@ impl GuardApp {
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let risk = compute_risk_summary(&self.vault);
+        self.cache.ensure_vault_metrics(&self.vault, self.vault_version);
+        let risk = self.cache.risk_summary.clone();
+        let kind_counts = self.cache.kind_counts;
+        let total_valid = self.cache.valid_findings_total;
         section_header(
             ui,
             &p,
@@ -627,6 +1082,8 @@ impl GuardApp {
                     }
                     if ui.button("Offline Plan").clicked() {
                         self.vault.ai_narrative = generate_offline_ai_summary(&self.vault);
+                        self.cache.narrative_dirty_since = None;
+                        self.bump_narrative();
                         self.persist();
                         self.tab = Tab::AiReport;
                     }
@@ -707,21 +1164,8 @@ impl GuardApp {
                         .strong(),
                 );
                 ui.add_space(6.0);
-                let total_valid = self
-                    .vault
-                    .findings
-                    .iter()
-                    .filter(|f| f.confidence != Confidence::FalsePositive)
-                    .count()
-                    .max(1);
-
                 for kind in FindingKind::all() {
-                    let count = self
-                        .vault
-                        .findings
-                        .iter()
-                        .filter(|f| f.confidence != Confidence::FalsePositive && &f.kind == kind)
-                        .count();
+                    let count = kind_counts[finding_kind_index(kind)];
                     let frac = count as f32 / total_valid as f32;
                     let col = match kind {
                         FindingKind::Breach => p.danger,
@@ -828,7 +1272,8 @@ impl GuardApp {
                     ui.label(egui::RichText::new("Target Identifiers").size(15.0).strong());
                     ui.add_space(6.0);
 
-                    Self::edit_tag_list(
+                    let mut id_changed = false;
+                    id_changed |= Self::edit_tag_list(
                         ui,
                         &p,
                         "Usernames / Handles",
@@ -837,7 +1282,7 @@ impl GuardApp {
                         &mut self.new_username,
                     );
                     ui.add_space(8.0);
-                    Self::edit_tag_list(
+                    id_changed |= Self::edit_tag_list(
                         ui,
                         &p,
                         "Email Addresses",
@@ -846,7 +1291,7 @@ impl GuardApp {
                         &mut self.new_email,
                     );
                     ui.add_space(8.0);
-                    Self::edit_tag_list(
+                    id_changed |= Self::edit_tag_list(
                         ui,
                         &p,
                         "Full Names / Aliases",
@@ -855,7 +1300,7 @@ impl GuardApp {
                         &mut self.new_name,
                     );
                     ui.add_space(8.0);
-                    Self::edit_tag_list(
+                    id_changed |= Self::edit_tag_list(
                         ui,
                         &p,
                         "Phone Numbers",
@@ -872,18 +1317,34 @@ impl GuardApp {
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("Country / Jurisdiction:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.vault.identity.country)
-                                    .hint_text("United States, Germany, India..."),
-                            );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.vault.identity.country)
+                                        .hint_text("United States, Germany, India..."),
+                                )
+                                .changed()
+                            {
+                                id_changed = true;
+                            }
                             ui.end_row();
                             ui.label("State / Region:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.vault.identity.state_region)
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.vault.identity.state_region,
+                                    )
                                     .hint_text("California, Bavaria..."),
-                            );
+                                )
+                                .changed()
+                            {
+                                id_changed = true;
+                            }
                             ui.end_row();
                         });
+
+                    if id_changed {
+                        self.bump_identity();
+                    }
 
                     if let Some(auth) = self.catalog.find_authority(&self.vault.identity.country) {
                         ui.add_space(6.0);
@@ -961,7 +1422,9 @@ impl GuardApp {
                             ui.end_row();
                         });
 
-                    let est_sites = select_sites(&self.catalog, &self.scan_opts).len();
+                    let est_sites = self
+                        .cache
+                        .estimated_site_count(&self.catalog, &self.scan_opts);
                     let est_total = est_sites * self.vault.identity.usernames.len().max(1);
                     ui.add_space(4.0);
                     ui.label(
@@ -1007,7 +1470,8 @@ impl GuardApp {
         hint: &str,
         items: &mut Vec<String>,
         draft: &mut String,
-    ) {
+    ) -> bool {
+        let mut modified = false;
         ui.label(egui::RichText::new(label).size(12.5).color(p.text_muted).strong());
         ui.horizontal_wrapped(|ui| {
             let mut remove_idx = None;
@@ -1018,6 +1482,7 @@ impl GuardApp {
             }
             if let Some(i) = remove_idx {
                 items.remove(i);
+                modified = true;
             }
         });
         ui.horizontal(|ui| {
@@ -1031,10 +1496,12 @@ impl GuardApp {
                 let val = draft.trim().to_string();
                 if !items.contains(&val) {
                     items.push(val);
+                    modified = true;
                 }
                 draft.clear();
             }
         });
+        modified
     }
 
     fn draw_vault(&mut self, ui: &mut egui::Ui) {
@@ -1139,99 +1606,28 @@ impl GuardApp {
             });
         });
 
-        let q = self.vault_search.to_lowercase();
-        let mut indices: Vec<usize> = self
-            .vault
-            .findings
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                if self.hide_false_positives && f.confidence == Confidence::FalsePositive {
-                    return false;
-                }
-                if self.only_open_items && f.status != ItemStatus::Open {
-                    return false;
-                }
-                if let Some(ref c) = self.filter_conf {
-                    if &f.confidence != c {
-                        return false;
-                    }
-                }
-                if let Some(ref k) = self.filter_kind {
-                    if &f.kind != k {
-                        return false;
-                    }
-                }
-                if let Some(ref d) = self.filter_decision {
-                    if &f.decision != d {
-                        return false;
-                    }
-                }
-                if let Some(ref s) = self.filter_status {
-                    if &f.status != s {
-                        return false;
-                    }
-                }
-                if !q.is_empty() {
-                    let hit = f.platform.to_lowercase().contains(&q)
-                        || f.domain.to_lowercase().contains(&q)
-                        || f.identifier.to_lowercase().contains(&q)
-                        || f.metadata.to_lowercase().contains(&q);
-                    if !hit {
-                        return false;
-                    }
-                }
-                true
-            })
-            .map(|(i, _)| i)
-            .collect();
-
-        match self.vault_sort {
-            VaultSort::Confidence => {
-                indices.sort_by(|&a, &b| {
-                    self.vault.findings[a]
-                        .confidence
-                        .cmp(&self.vault.findings[b].confidence)
-                        .then_with(|| {
-                            self.vault.findings[a]
-                                .platform
-                                .to_lowercase()
-                                .cmp(&self.vault.findings[b].platform.to_lowercase())
-                        })
-                });
-            }
-            VaultSort::PlatformAsc => {
-                indices.sort_by(|&a, &b| {
-                    self.vault.findings[a]
-                        .platform
-                        .to_lowercase()
-                        .cmp(&self.vault.findings[b].platform.to_lowercase())
-                });
-            }
-            VaultSort::Difficulty => {
-                indices.sort_by(|&a, &b| {
-                    self.vault.findings[a]
-                        .difficulty
-                        .cmp(&self.vault.findings[b].difficulty)
-                });
-            }
-            VaultSort::Status => {
-                indices.sort_by(|&a, &b| {
-                    self.vault.findings[a]
-                        .status
-                        .label()
-                        .cmp(self.vault.findings[b].status.label())
-                });
-            }
-        }
+        self.cache.ensure_vault_filtered(
+            &self.vault.findings,
+            self.vault_version,
+            &self.vault_search,
+            &self.filter_conf,
+            &self.filter_kind,
+            &self.filter_decision,
+            &self.filter_status,
+            self.vault_sort,
+            self.hide_false_positives,
+            self.only_open_items,
+        );
+        let visible_count = self.cache.vault_filtered.len();
 
         ui.add_space(6.0);
         let mut bulk_changed = false;
+        let mut export_csv_requested = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
                     "Showing {} of {} findings",
-                    indices.len(),
+                    visible_count,
                     self.vault.findings.len()
                 ))
                 .color(p.text_muted)
@@ -1240,172 +1636,226 @@ impl GuardApp {
             ui.separator();
             ui.label(egui::RichText::new("Bulk:").size(11.5).color(p.text_muted));
             if ui.small_button("Mark Visible Delete").clicked() {
-                for &idx in &indices {
+                for &idx in &self.cache.vault_filtered {
                     self.vault.findings[idx].decision = Decision::Delete;
                 }
                 bulk_changed = true;
             }
             if ui.small_button("Mark Visible Not Mine").clicked() {
-                for &idx in &indices {
+                for &idx in &self.cache.vault_filtered {
                     self.vault.findings[idx].decision = Decision::NotMine;
                     self.vault.findings[idx].status = ItemStatus::Ignored;
                 }
                 bulk_changed = true;
             }
             if ui.small_button("Export Filtered CSV").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("fxckprivicy_guard_findings.csv")
-                    .save_file()
-                {
-                    let refs: Vec<&Finding> =
-                        indices.iter().map(|&i| &self.vault.findings[i]).collect();
-                    if let Err(e) = std::fs::write(&path, render_csv_findings(&refs)) {
-                        self.set_toast(format!("CSV export failed: {e}"), true);
-                    } else {
-                        let msg = format!("Exported {} rows to {}", refs.len(), path.display());
-                        self.push_log(&msg);
-                        self.set_toast(msg, false);
-                    }
-                }
+                export_csv_requested = true;
             }
         });
+        if export_csv_requested
+            && let Some(path) = rfd::FileDialog::new()
+                .set_file_name("fxckprivicy_guard_findings.csv")
+                .save_file()
+        {
+            let refs: Vec<&Finding> = self
+                .cache
+                .vault_filtered
+                .iter()
+                .map(|&i| &self.vault.findings[i])
+                .collect();
+            if let Err(e) = std::fs::write(&path, render_csv_findings(&refs)) {
+                self.set_toast(format!("CSV export failed: {e}"), true);
+            } else {
+                let msg = format!("Exported {} rows to {}", refs.len(), path.display());
+                self.push_log(&msg);
+                self.set_toast(msg, false);
+            }
+        }
         if bulk_changed {
+            self.bump_vault();
             self.persist();
             self.set_toast("Bulk triage updated.", false);
         }
 
         ui.add_space(6.0);
         let mut changed = false;
-        egui::ScrollArea::vertical()
-            .id_salt("vault_scroll")
-            .show(ui, |ui| {
-                if indices.is_empty() {
-                    card_frame(&p).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(
-                                "No findings match the current filters. Run a scan or import a browser CSV to populate your vault.",
-                            )
-                            .color(p.text_muted),
-                        );
-                    });
-                }
-                for idx in indices {
-                    let f = &mut self.vault.findings[idx];
-                    card_frame(&p).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let badge_col = match f.confidence {
-                                Confidence::High => p.danger,
-                                Confidence::Medium => p.warning,
-                                _ => p.text_muted,
-                            };
-                            pill(ui, f.confidence.label(), badge_col);
-                            pill(ui, f.kind.label(), p.info);
-                            if f.is_nsfw {
-                                pill(ui, "NSFW", p.danger);
-                            }
+        let mut pending_open: Option<String> = None;
 
-                            ui.label(egui::RichText::new(&f.platform).size(14.0).strong());
-                            ui.label(
-                                egui::RichText::new(&f.identifier)
-                                    .monospace()
-                                    .color(p.accent),
-                            );
-                            if !f.domain.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("({})", f.domain))
-                                        .size(11.5)
-                                        .color(p.text_muted),
-                                );
-                            }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                egui::ComboBox::from_id_salt(format!("st_{}", f.id))
-                                    .width(92.0)
-                                    .selected_text(f.status.label())
-                                    .show_ui(ui, |ui| {
-                                        for s in ItemStatus::all() {
-                                            if ui
-                                                .selectable_value(&mut f.status, s.clone(), s.label())
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-
-                                egui::ComboBox::from_id_salt(format!("dec_{}", f.id))
-                                    .width(110.0)
-                                    .selected_text(f.decision.label())
-                                    .show_ui(ui, |ui| {
-                                        for d in Decision::all() {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut f.decision,
-                                                    d.clone(),
-                                                    d.label(),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if !f.url.is_empty() && ui.small_button("Open Trace").clicked() {
-                                let _ = open::that(&f.url);
-                            }
-                            if !f.url.is_empty() && ui.small_button("Copy URL").clicked() {
-                                ui.ctx().copy_text(f.url.clone());
-                            }
-                            if !f.deletion_url.is_empty()
-                                && ui
-                                    .small_button(format!("Delete Guide ({})", f.difficulty))
-                                    .clicked()
-                            {
-                                let _ = open::that(&f.deletion_url);
-                            }
-                            if !f.export_url.is_empty() && ui.small_button("Export Data").clicked()
-                            {
-                                let _ = open::that(&f.export_url);
-                            }
-                            if !f.deactivate_url.is_empty()
-                                && ui.small_button("Deactivate").clicked()
-                            {
-                                let _ = open::that(&f.deactivate_url);
-                            }
-                            if !f.discovered_at.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(format!("Seen {}", f.discovered_at))
-                                        .size(11.0)
-                                        .color(p.text_muted),
-                                );
-                            }
-                        });
-
-                        if !f.metadata.is_empty() || !f.deletion_notes.is_empty() {
-                            ui.add_space(2.0);
-                            let note_line = if f.deletion_notes.is_empty() {
-                                f.metadata.clone()
-                            } else if f.metadata.is_empty() {
-                                format!("Guide: {}", f.deletion_notes)
-                            } else {
-                                format!("{}  •  Guide: {}", f.metadata, f.deletion_notes)
-                            };
-                            ui.label(
-                                egui::RichText::new(note_line)
-                                    .size(11.5)
-                                    .color(p.text_muted),
-                            );
-                        }
-                    });
-                    ui.add_space(5.0);
-                }
+        if visible_count == 0 {
+            card_frame(&p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "No findings match the current filters. Run a scan or import a browser CSV to populate your vault.",
+                    )
+                    .color(p.text_muted),
+                );
             });
+        } else {
+            let indices = &self.cache.vault_filtered;
+            let findings = &mut self.vault.findings;
+            egui::ScrollArea::vertical()
+                .id_salt("vault_scroll")
+                .auto_shrink([false, false])
+                .show_rows(ui, VAULT_ROW_HEIGHT, indices.len(), |ui, row_range| {
+                    for row_idx in row_range {
+                        let idx = indices[row_idx];
+                        let f = &mut findings[idx];
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), VAULT_ROW_HEIGHT - 4.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                card_frame(&p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        let badge_col = match f.confidence {
+                                            Confidence::High => p.danger,
+                                            Confidence::Medium => p.warning,
+                                            _ => p.text_muted,
+                                        };
+                                        pill(ui, f.confidence.label(), badge_col);
+                                        pill(ui, f.kind.label(), p.info);
+                                        if f.is_nsfw {
+                                            pill(ui, "NSFW", p.danger);
+                                        }
+
+                                        ui.label(
+                                            egui::RichText::new(&f.platform).size(14.0).strong(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&f.identifier)
+                                                .monospace()
+                                                .color(p.accent),
+                                        );
+                                        if !f.domain.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!("({})", f.domain))
+                                                    .size(11.5)
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                egui::ComboBox::from_id_salt(format!(
+                                                    "st_{}",
+                                                    f.id
+                                                ))
+                                                .width(92.0)
+                                                .selected_text(f.status.label())
+                                                .show_ui(ui, |ui| {
+                                                    for s in ItemStatus::all() {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut f.status,
+                                                                s.clone(),
+                                                                s.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+
+                                                egui::ComboBox::from_id_salt(format!(
+                                                    "dec_{}",
+                                                    f.id
+                                                ))
+                                                .width(110.0)
+                                                .selected_text(f.decision.label())
+                                                .show_ui(ui, |ui| {
+                                                    for d in Decision::all() {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut f.decision,
+                                                                d.clone(),
+                                                                d.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !f.url.is_empty()
+                                            && ui.small_button("Open Trace").clicked()
+                                        {
+                                            pending_open = Some(f.url.clone());
+                                        }
+                                        if !f.url.is_empty()
+                                            && ui.small_button("Copy URL").clicked()
+                                        {
+                                            ui.ctx().copy_text(f.url.clone());
+                                        }
+                                        if !f.deletion_url.is_empty()
+                                            && ui
+                                                .small_button(format!(
+                                                    "Delete Guide ({})",
+                                                    f.difficulty
+                                                ))
+                                                .clicked()
+                                        {
+                                            pending_open = Some(f.deletion_url.clone());
+                                        }
+                                        if !f.export_url.is_empty()
+                                            && ui.small_button("Export Data").clicked()
+                                        {
+                                            pending_open = Some(f.export_url.clone());
+                                        }
+                                        if !f.deactivate_url.is_empty()
+                                            && ui.small_button("Deactivate").clicked()
+                                        {
+                                            pending_open = Some(f.deactivate_url.clone());
+                                        }
+                                        if !f.discovered_at.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Seen {}",
+                                                    f.discovered_at
+                                                ))
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                            );
+                                        }
+                                    });
+
+                                    if !f.metadata.is_empty() || !f.deletion_notes.is_empty() {
+                                        ui.add_space(2.0);
+                                        let note_line = if f.deletion_notes.is_empty() {
+                                            f.metadata.clone()
+                                        } else if f.metadata.is_empty() {
+                                            format!("Guide: {}", f.deletion_notes)
+                                        } else {
+                                            format!("{}  •  Guide: {}", f.metadata, f.deletion_notes)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(note_line)
+                                                    .size(11.5)
+                                                    .color(p.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+        if let Some(url) = pending_open {
+            self.open_external_url(&url, false);
+        }
         if changed {
+            self.bump_vault();
             self.persist();
         }
     }
@@ -1528,6 +1978,7 @@ impl GuardApp {
                                     for f in items {
                                         upsert_finding(&mut self.vault, f);
                                     }
+                                    self.bump_vault();
                                     let msg = format!(
                                         "Imported {n} saved sites from browser CSV (passwords stripped)."
                                     );
@@ -1556,6 +2007,7 @@ impl GuardApp {
                                     self.vault.archives.push(summary);
                                     self.selected_archive_idx =
                                         self.vault.archives.len().saturating_sub(1);
+                                    self.bump_vault();
                                     self.persist();
                                 }
                                 Err(e) => {
@@ -1582,6 +2034,7 @@ impl GuardApp {
                                     self.vault.archives.push(summary);
                                     self.selected_archive_idx =
                                         self.vault.archives.len().saturating_sub(1);
+                                    self.bump_vault();
                                     self.persist();
                                 }
                                 Err(e) => {
@@ -1621,6 +2074,7 @@ impl GuardApp {
                             self.selected_archive_idx = self
                                 .selected_archive_idx
                                 .min(self.vault.archives.len().saturating_sub(1));
+                            self.bump_vault();
                             self.persist();
                         }
                     }
@@ -1691,6 +2145,8 @@ impl GuardApp {
             "Filter 1,340+ data brokers, generate GDPR/CCPA/DPDP erasure emails, dispatch via SMTP or mailto, and track status.",
         );
 
+        let mut pending_open: Option<(String, bool)> = None;
+
         if let Some(auth) = self.catalog.find_authority(&self.vault.identity.country) {
             subcard_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1704,7 +2160,7 @@ impl GuardApp {
                         .strong(),
                     );
                     if !auth.website.is_empty() && ui.small_button("Open Regulator").clicked() {
-                        let _ = open::that(&auth.website);
+                        pending_open = Some((auth.website.clone(), false));
                     }
                 });
             });
@@ -1762,36 +2218,18 @@ impl GuardApp {
             });
         });
 
-        let q = self.broker_search.to_lowercase();
-        let filtered: Vec<BrokerInfo> = self
-            .catalog
-            .brokers
-            .iter()
-            .filter(|b| {
-                if self.broker_email_only && b.email.trim().is_empty() {
-                    return false;
-                }
-                if self.broker_region != "all" && b.region.to_lowercase() != self.broker_region {
-                    return false;
-                }
-                if !q.is_empty()
-                    && !b.name.to_lowercase().contains(&q)
-                    && !b.category.to_lowercase().contains(&q)
-                    && !b.email.to_lowercase().contains(&q)
-                {
-                    return false;
-                }
-                true
-            })
-            .take(150)
-            .cloned()
-            .collect();
+        self.cache.ensure_brokers_filtered(
+            &self.broker_search,
+            &self.broker_region,
+            self.broker_email_only,
+        );
+        let filtered_len = self.cache.broker_filtered.len();
 
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(format!(
                 "Displaying {} matching brokers (catalog total: {})",
-                filtered.len(),
+                filtered_len,
                 self.catalog.brokers.len()
             ))
             .size(12.0)
@@ -1799,136 +2237,187 @@ impl GuardApp {
         );
         ui.add_space(4.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("brokers_scroll")
-            .max_height(340.0)
-            .show(ui, |ui| {
-                for b in &filtered {
-                    let st = self
-                        .vault
-                        .broker_records
-                        .get(&b.id)
-                        .map(|r| r.status.clone())
-                        .unwrap_or(BrokerStatus::NotSent);
+        let mut broker_status_changed = false;
+        let mut send_smtp_broker_idx: Option<usize> = None;
+        let mut selected_broker_update: Option<String> = None;
 
-                    card_frame(&p).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(&b.name).size(14.0).strong());
-                            pill(ui, &b.region.to_uppercase(), p.info);
-                            if !b.category.is_empty() {
-                                pill(ui, &b.category, p.text_muted);
-                            }
-                            if !b.email.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(&b.email)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(p.accent),
-                                );
-                            }
+        {
+            let filtered_indices = &self.cache.broker_filtered;
+            let brokers = &self.catalog.brokers;
+            let vault = &mut self.vault;
+            let busy = self.busy;
 
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let mut new_st = st.clone();
-                                egui::ComboBox::from_id_salt(format!("bst_{}", b.id))
-                                    .width(110.0)
-                                    .selected_text(new_st.label())
-                                    .show_ui(ui, |ui| {
-                                        for opt in BrokerStatus::all() {
-                                            ui.selectable_value(
-                                                &mut new_st,
-                                                opt.clone(),
-                                                opt.label(),
+            egui::ScrollArea::vertical()
+                .id_salt("brokers_scroll")
+                .max_height(340.0)
+                .auto_shrink([false, false])
+                .show_rows(ui, BROKER_ROW_HEIGHT, filtered_indices.len(), |ui, row_range| {
+                    for row_idx in row_range {
+                        let b_idx = filtered_indices[row_idx];
+                        let b = &brokers[b_idx];
+                        let st = vault
+                            .broker_records
+                            .get(&b.id)
+                            .map(|r| r.status.clone())
+                            .unwrap_or(BrokerStatus::NotSent);
+
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), BROKER_ROW_HEIGHT - 4.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                card_frame(&p).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(egui::RichText::new(&b.name).size(14.0).strong());
+                                        pill(ui, &b.region.to_uppercase(), p.info);
+                                        if !b.category.is_empty() {
+                                            pill(ui, &b.category, p.text_muted);
+                                        }
+                                        if !b.email.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(&b.email)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(p.accent),
                                             );
                                         }
-                                    });
-                                if new_st != st {
-                                    self.vault.broker_records.insert(
-                                        b.id.clone(),
-                                        BrokerRecord {
-                                            broker_id: b.id.clone(),
-                                            status: new_st,
-                                            updated_at: Utc::now().format("%Y-%m-%d").to_string(),
-                                            notes: String::new(),
-                                        },
-                                    );
-                                    self.persist();
-                                }
-                            });
-                        });
 
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if !b.email.is_empty() {
-                                if ui
-                                    .add_enabled(!self.busy, accent_button("Send via SMTP", &p))
-                                    .clicked()
-                                {
-                                    self.busy = true;
-                                    self.active_job = format!("Emailing {}", b.name);
-                                    let smtp = self.vault.smtp.clone();
-                                    let broker = b.clone();
-                                    let id = self.vault.identity.clone();
-                                    let tx = self.tx.clone();
-                                    let ctx_c = ui.ctx().clone();
-                                    self.rt.spawn(async move {
-                                        let res = send_erasure_email(&smtp, &broker, &id)
-                                            .await
-                                            .map_err(|e| e.to_string());
-                                        let _ = tx.send(WorkerMsg::BrokerSent(broker.id, res));
-                                        ctx_c.request_repaint();
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let mut new_st = st.clone();
+                                                egui::ComboBox::from_id_salt(format!(
+                                                    "bst_{}",
+                                                    b.id
+                                                ))
+                                                .width(110.0)
+                                                .selected_text(new_st.label())
+                                                .show_ui(ui, |ui| {
+                                                    for opt in BrokerStatus::all() {
+                                                        ui.selectable_value(
+                                                            &mut new_st,
+                                                            opt.clone(),
+                                                            opt.label(),
+                                                        );
+                                                    }
+                                                });
+                                                if new_st != st {
+                                                    vault.broker_records.insert(
+                                                        b.id.clone(),
+                                                        BrokerRecord {
+                                                            broker_id: b.id.clone(),
+                                                            status: new_st,
+                                                            updated_at: Utc::now()
+                                                                .format("%Y-%m-%d")
+                                                                .to_string(),
+                                                            notes: String::new(),
+                                                        },
+                                                    );
+                                                    broker_status_changed = true;
+                                                }
+                                            },
+                                        );
                                     });
-                                }
-                                if ui.small_button("Open Mail App").clicked() {
-                                    if let Some(mailto) = build_mailto_url(
-                                        b,
-                                        &self.vault.identity,
-                                        &self.vault.smtp.username,
-                                    ) {
-                                        let _ = open::that(mailto);
-                                    }
-                                }
-                            }
-                            if !b.opt_out_url.is_empty() && ui.small_button("Opt-Out Form").clicked()
-                            {
-                                let _ = open::that(&b.opt_out_url);
-                            }
-                            if ui.small_button("Preview Template").clicked() {
-                                self.selected_broker_id = Some(b.id.clone());
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-            });
 
-        if let Some(ref bid) = self.selected_broker_id {
-            if let Some(b) = self.catalog.brokers.iter().find(|x| &x.id == bid) {
-                let (subj, body) =
-                    build_erasure_email(b, &self.vault.identity, &self.vault.smtp.username);
-                ui.add_space(8.0);
-                card_frame(&p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Erasure Template — {subj}"))
-                                .strong()
-                                .color(p.accent),
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if !b.email.is_empty() {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy,
+                                                    accent_button("Send via SMTP", &p),
+                                                )
+                                                .clicked()
+                                            {
+                                                send_smtp_broker_idx = Some(b_idx);
+                                            }
+                                            if ui.small_button("Open Mail App").clicked()
+                                                && let Some(mailto) = build_mailto_url(
+                                                    b,
+                                                    &vault.identity,
+                                                    &vault.smtp.username,
+                                                )
+                                            {
+                                                pending_open = Some((mailto, true));
+                                            }
+                                        }
+                                        if !b.opt_out_url.is_empty()
+                                            && ui.small_button("Opt-Out Form").clicked()
+                                        {
+                                            pending_open = Some((b.opt_out_url.clone(), false));
+                                        }
+                                        if ui.small_button("Preview Template").clicked() {
+                                            selected_broker_update = Some(b.id.clone());
+                                        }
+                                    });
+                                });
+                            },
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Copy Body").clicked() {
-                                ui.ctx().copy_text(body.clone());
-                                self.set_toast("Copied erasure email body to clipboard.", false);
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("broker_preview_scroll")
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            ui.monospace(body);
-                        });
+                        ui.add_space(4.0);
+                    }
                 });
-            }
+        }
+
+        if let Some(bid) = selected_broker_update {
+            self.selected_broker_id = Some(bid);
+        }
+        if broker_status_changed {
+            self.bump_vault();
+            self.persist();
+        }
+        if let Some(b_idx) = send_smtp_broker_idx {
+            let broker = self.catalog.brokers[b_idx].clone();
+            self.busy = true;
+            self.active_job = format!("Emailing {}", broker.name);
+            let smtp = self.vault.smtp.clone();
+            let id = self.vault.identity.clone();
+            let tx = self.tx.clone();
+            let ctx_c = ui.ctx().clone();
+            self.rt.spawn(async move {
+                let res = send_erasure_email(&smtp, &broker, &id)
+                    .await
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(WorkerMsg::BrokerSent(broker.id, res));
+                ctx_c.request_repaint();
+            });
+        }
+        if let Some((url, allow_mailto)) = pending_open {
+            self.open_external_url(&url, allow_mailto);
+        }
+
+        let mut copied_body = false;
+        if let Some((subj, body)) = self.cache.ensure_erasure_preview(
+            &self.catalog,
+            self.selected_broker_id.as_deref(),
+            &self.vault,
+            self.identity_version,
+        ) {
+            ui.add_space(8.0);
+            card_frame(&p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Erasure Template — {subj}"))
+                            .strong()
+                            .color(p.accent),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy Body").clicked() {
+                            ui.ctx().copy_text(body.clone());
+                            copied_body = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("broker_preview_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.monospace(body);
+                    });
+            });
+        }
+        if copied_body {
+            self.set_toast("Copied erasure email body to clipboard.", false);
         }
     }
 
@@ -1941,50 +2430,58 @@ impl GuardApp {
             "Run targeted Google/DuckDuckGo self-audits for leaked documents, pastes, and phone formats.",
         );
 
-        let dorks = generate_dorks(&self.vault.identity);
-        egui::ScrollArea::vertical()
-            .id_salt("dorks_scroll")
-            .max_height(330.0)
-            .show(ui, |ui| {
-                if dorks.is_empty() {
-                    card_frame(&p).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(
-                                "Add a name, email, username, or phone number in Identity & Scan to generate self-audit dorks.",
-                            )
-                            .color(p.text_muted),
-                        );
-                    });
-                }
-                for d in dorks {
-                    card_frame(&p).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            pill(ui, &d.category, p.accent);
-                            ui.label(egui::RichText::new(&d.label).strong());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Copy Query").clicked() {
-                                    ui.ctx().copy_text(d.query.clone());
-                                    self.set_toast("Copied search query to clipboard.", false);
-                                }
-                                if ui.small_button("DuckDuckGo").clicked() {
-                                    let _ = open::that(&d.ddg_url);
-                                }
-                                if ui.small_button("Google").clicked() {
-                                    let _ = open::that(&d.google_url);
-                                }
-                            });
-                        });
-                        ui.add_space(3.0);
-                        ui.label(
-                            egui::RichText::new(&d.query)
-                                .monospace()
-                                .size(11.5)
+        let mut pending_open: Option<String> = None;
+        let mut copied_query = false;
+
+        {
+            let dorks = self.cache.ensure_dorks(&self.vault, self.identity_version);
+            egui::ScrollArea::vertical()
+                .id_salt("dorks_scroll")
+                .max_height(330.0)
+                .show(ui, |ui| {
+                    if dorks.is_empty() {
+                        card_frame(&p).show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Add a name, email, username, or phone number in Identity & Scan to generate self-audit dorks.",
+                                )
                                 .color(p.text_muted),
-                        );
-                    });
-                    ui.add_space(4.0);
-                }
-            });
+                            );
+                        });
+                    }
+                    for d in dorks {
+                        card_frame(&p).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, &d.category, p.accent);
+                                ui.label(egui::RichText::new(&d.label).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Copy Query").clicked() {
+                                            ui.ctx().copy_text(d.query.clone());
+                                            copied_query = true;
+                                        }
+                                        if ui.small_button("DuckDuckGo").clicked() {
+                                            pending_open = Some(d.ddg_url.clone());
+                                        }
+                                        if ui.small_button("Google").clicked() {
+                                            pending_open = Some(d.google_url.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(&d.query)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.text_muted),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        }
 
         ui.add_space(10.0);
         ui.label(
@@ -2002,12 +2499,19 @@ impl GuardApp {
                     ui.label(egui::RichText::new(desc).size(11.5).color(p.text_muted));
                     ui.add_space(4.0);
                     if ui.small_button("Open Removal Form").clicked() {
-                        let _ = open::that(url);
+                        pending_open = Some(url.to_string());
                     }
                 });
                 col.add_space(6.0);
             }
         });
+
+        if copied_query {
+            self.set_toast("Copied search query to clipboard.", false);
+        }
+        if let Some(url) = pending_open {
+            self.open_external_url(&url, false);
+        }
     }
 
     fn draw_reports(&mut self, ui: &mut egui::Ui) {
@@ -2061,6 +2565,8 @@ impl GuardApp {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(accent_button("Generate Offline Plan", &p)).clicked() {
                     self.vault.ai_narrative = generate_offline_ai_summary(&self.vault);
+                    self.cache.narrative_dirty_since = None;
+                    self.bump_narrative();
                     self.persist();
                     self.set_toast("Generated offline privacy action plan.", false);
                 }
@@ -2134,11 +2640,17 @@ impl GuardApp {
                 card_frame(&p).show(ui, |ui| {
                     ui.label(egui::RichText::new("Action Plan Narrative (Editable)").strong());
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.vault.ai_narrative)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(10),
-                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::multiline(&mut self.vault.ai_narrative)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10),
+                        )
+                        .changed()
+                    {
+                        self.bump_narrative();
+                        self.cache.mark_narrative_typing(Instant::now());
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -2157,10 +2669,16 @@ impl GuardApp {
                         );
                     });
                     ui.add_space(4.0);
-                    let preview = match self.report_preview {
-                        ReportPreviewMode::Markdown => render_markdown_report(&self.vault),
-                        ReportPreviewMode::Json => render_json_report(&self.vault),
-                    };
+                    let (preview, repaint_after) = self.cache.ensure_report_preview(
+                        &self.vault,
+                        self.vault_version,
+                        self.narrative_version,
+                        self.report_preview,
+                        Instant::now(),
+                    );
+                    if let Some(delay) = repaint_after {
+                        ui.ctx().request_repaint_after(delay);
+                    }
                     ui.monospace(preview);
                 });
             });
@@ -2203,5 +2721,130 @@ impl eframe::App for GuardApp {
                     Tab::AiReport => self.draw_reports(ui),
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_finding(id: &str, kind: FindingKind, platform: &str, difficulty: &str) -> Finding {
+        Finding {
+            id: id.into(),
+            kind,
+            identifier: "alice".into(),
+            platform: platform.into(),
+            domain: format!("{}.example", platform.to_lowercase()),
+            url: format!("https://{}.example/alice", platform.to_lowercase()),
+            sources: vec!["test".into()],
+            metadata: String::new(),
+            confidence: Confidence::High,
+            is_nsfw: false,
+            deletion_url: String::new(),
+            export_url: String::new(),
+            deactivate_url: String::new(),
+            difficulty: difficulty.into(),
+            deletion_notes: String::new(),
+            decision: Decision::Pending,
+            status: ItemStatus::Open,
+            discovered_at: "2026-12-22".into(),
+        }
+    }
+
+    #[test]
+    fn semantic_difficulty_rank_orders_properly() {
+        let mut diffs = vec!["unknown", "impossible", "hard", "easy", "limited", "medium"];
+        diffs.sort_by_key(|d| difficulty_rank(d));
+        assert_eq!(
+            diffs,
+            vec!["easy", "medium", "hard", "limited", "impossible", "unknown"]
+        );
+    }
+
+    #[test]
+    fn view_cache_computes_single_pass_counts_sorts_difficulty_and_invalidates() {
+        let catalog = Catalog::load().expect("catalog");
+        let mut cache = UiViewCache::new(&catalog);
+        let mut vault = PrivacyVault::default();
+        vault
+            .findings
+            .push(sample_finding("1", FindingKind::Username, "Zeta", "hard"));
+        vault
+            .findings
+            .push(sample_finding("2", FindingKind::Breach, "Alpha", "easy"));
+        vault
+            .findings
+            .push(sample_finding("3", FindingKind::Email, "Beta", "unknown"));
+        vault
+            .findings
+            .push(sample_finding("4", FindingKind::Username, "Gamma", "medium"));
+        let mut fp = sample_finding("5", FindingKind::Username, "Fake", "easy");
+        fp.confidence = Confidence::FalsePositive;
+        vault.findings.push(fp);
+
+        // Single-pass metrics & kind counts
+        cache.ensure_vault_metrics(&vault, 1);
+        assert_eq!(cache.valid_findings_total, 4);
+        assert_eq!(cache.kind_counts[finding_kind_index(&FindingKind::Username)], 2);
+        assert_eq!(cache.kind_counts[finding_kind_index(&FindingKind::Breach)], 1);
+        assert_eq!(cache.kind_counts[finding_kind_index(&FindingKind::Email)], 1);
+        assert_eq!(cache.risk_summary.open_total, 4);
+
+        // Semantic difficulty sorting via precomputed keys
+        let sorted = cache.ensure_vault_filtered(
+            &vault.findings,
+            1,
+            "",
+            &None,
+            &None,
+            &None,
+            &None,
+            VaultSort::Difficulty,
+            true,
+            false,
+        );
+        let ordered_platforms: Vec<&str> = sorted
+            .iter()
+            .map(|&i| vault.findings[i].platform.as_str())
+            .collect();
+        assert_eq!(ordered_platforms, vec!["Alpha", "Gamma", "Zeta", "Beta"]);
+
+        // Broker filtering returns indices without cloning BrokerInfo
+        let brokers_all = cache.ensure_brokers_filtered("", "all", false);
+        assert_eq!(brokers_all.len(), 150);
+        let brokers_spokeo = cache.ensure_brokers_filtered("spokeo", "all", false);
+        assert!(!brokers_spokeo.is_empty());
+        assert!(brokers_spokeo
+            .iter()
+            .all(|&idx| catalog.brokers[idx].name.to_lowercase().contains("spokeo")));
+
+        // Report preview caching & narrative typing debounce
+        let t0 = Instant::now();
+        let (initial_md, wait0) =
+            cache.ensure_report_preview(&vault, 1, 1, ReportPreviewMode::Markdown, t0);
+        assert!(wait0.is_none());
+        assert!(initial_md.contains("Alpha"));
+
+        vault.ai_narrative = "Updated Plan".into();
+        cache.mark_narrative_typing(t0);
+        let (debounced_md, wait1) = cache.ensure_report_preview(
+            &vault,
+            1,
+            2,
+            ReportPreviewMode::Markdown,
+            t0 + Duration::from_millis(50),
+        );
+        assert!(wait1.is_some());
+        assert!(!debounced_md.contains("Updated Plan"));
+
+        let (refreshed_md, wait2) = cache.ensure_report_preview(
+            &vault,
+            1,
+            2,
+            ReportPreviewMode::Markdown,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(wait2.is_none());
+        assert!(refreshed_md.contains("Updated Plan"));
     }
 }

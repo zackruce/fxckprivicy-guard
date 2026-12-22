@@ -1,5 +1,6 @@
 use crate::catalog::Catalog;
 use crate::models::{Confidence, Decision, Finding, FindingKind, ItemStatus, PrivacyVault};
+use crate::url_guard::validate_http_url;
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -31,10 +32,26 @@ struct LegacyTargets {
     locations: Vec<String>,
 }
 
+fn sanitize_url_field(field: &mut String) {
+    if !field.is_empty() && validate_http_url(field).is_err() {
+        field.clear();
+    }
+}
+
+pub fn sanitize_finding_urls(f: &mut Finding) {
+    sanitize_url_field(&mut f.url);
+    sanitize_url_field(&mut f.deletion_url);
+    sanitize_url_field(&mut f.export_url);
+    sanitize_url_field(&mut f.deactivate_url);
+}
+
 pub fn load_or_init_vault(path: &Path, catalog: &Catalog) -> PrivacyVault {
     if path.exists() {
         if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(v) = serde_json::from_str::<PrivacyVault>(&raw) {
+            if let Ok(mut v) = serde_json::from_str::<PrivacyVault>(&raw) {
+                for f in &mut v.findings {
+                    sanitize_finding_urls(f);
+                }
                 return v;
             }
         }
@@ -233,7 +250,7 @@ fn import_legacy_inventory(raw: &str, catalog: &Catalog) -> Vec<Finding> {
         if !seen.insert(id.clone()) {
             continue;
         }
-        let f = enrich_finding(
+        let mut f = enrich_finding(
             Finding {
                 id,
                 kind,
@@ -256,6 +273,7 @@ fn import_legacy_inventory(raw: &str, catalog: &Catalog) -> Vec<Finding> {
             },
             catalog,
         );
+        sanitize_finding_urls(&mut f);
         out.push(f);
     }
     out
@@ -337,5 +355,54 @@ mod tests {
         let reloaded = load_or_init_vault(&tmp, &catalog);
         assert_eq!(reloaded.identity.usernames, vec!["test_user"]);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn load_and_csv_import_sanitize_unsafe_url_schemes() {
+        let catalog = Catalog::load().expect("catalog");
+        let tmp = std::env::temp_dir().join("fpg_unit_test_unsafe_urls.json");
+        let _ = fs::remove_file(&tmp);
+
+        let mut vault = PrivacyVault::default();
+        vault.findings.push(Finding {
+            id: "username:evil.test:alice".into(),
+            kind: FindingKind::Username,
+            identifier: "alice".into(),
+            platform: "Evil".into(),
+            domain: "evil.test".into(),
+            url: "file:///etc/passwd".into(),
+            sources: vec!["test".into()],
+            metadata: String::new(),
+            confidence: Confidence::High,
+            is_nsfw: false,
+            deletion_url: "javascript:alert(1)".into(),
+            export_url: "cmd:/c calc".into(),
+            deactivate_url: "https://evil.test/deactivate".into(),
+            difficulty: "easy".into(),
+            deletion_notes: String::new(),
+            decision: Decision::Pending,
+            status: ItemStatus::Open,
+            discovered_at: "2026-12-22".into(),
+        });
+        save_vault(&tmp, &vault).expect("save vault");
+
+        let reloaded = load_or_init_vault(&tmp, &catalog);
+        assert_eq!(reloaded.findings.len(), 1);
+        let f = &reloaded.findings[0];
+        assert!(f.url.is_empty());
+        assert!(f.deletion_url.is_empty());
+        assert!(f.export_url.is_empty());
+        assert_eq!(f.deactivate_url, "https://evil.test/deactivate");
+        let _ = fs::remove_file(&tmp);
+
+        let csv = "confidence,kind,identifier,platform,domain,url,sources,difficulty,deletion_url,deletion_notes,metadata\n\
+HIGH,username,alice,GoodSite,good.example,https://good.example/alice,osint,easy,file:///C:/calc.exe,note,meta\n\
+LOW,username,bob,BadSite,bad.example,javascript:alert(1),osint,hard,https://bad.example/del,note,meta\n";
+        let imported = import_legacy_inventory(csv, &catalog);
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].url, "https://good.example/alice");
+        assert!(imported[0].deletion_url.is_empty());
+        assert!(imported[1].url.is_empty());
+        assert_eq!(imported[1].deletion_url, "https://bad.example/del");
     }
 }

@@ -1,4 +1,5 @@
 use flate2::read::GzDecoder;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
@@ -27,6 +28,33 @@ pub struct SiteProbe {
     pub is_nsfw: bool,
     pub rank: u64,
     pub regex_check: Option<String>,
+    #[serde(skip)]
+    pub compiled_regex: Option<Regex>,
+    #[serde(skip)]
+    pub presence_strs_lower: Vec<String>,
+    #[serde(skip)]
+    pub absence_strs_lower: Vec<String>,
+}
+
+impl SiteProbe {
+    pub fn prepare(&mut self) {
+        self.compiled_regex = self
+            .regex_check
+            .as_deref()
+            .and_then(|pat| Regex::new(pat).ok());
+        self.presence_strs_lower = self
+            .presence_strs
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        self.absence_strs_lower = self
+            .absence_strs
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -120,7 +148,10 @@ pub fn root_domain(raw_url: &str) -> String {
 
 impl Catalog {
     pub fn load() -> anyhow::Result<Self> {
-        let sites: Vec<SiteProbe> = serde_json::from_str(&gunzip_to_string(SITES_GZ)?)?;
+        let mut sites: Vec<SiteProbe> = serde_json::from_str(&gunzip_to_string(SITES_GZ)?)?;
+        for site in &mut sites {
+            site.prepare();
+        }
         let guides: Vec<DeletionGuide> = serde_json::from_str(&gunzip_to_string(GUIDES_GZ)?)?;
         let brokers: Vec<BrokerInfo> = serde_json::from_str(&gunzip_to_string(BROKERS_GZ)?)?;
         let email_checks: Vec<EmailCheck> = serde_json::from_str(EMAIL_CHECKS_JSON)?;
@@ -177,6 +208,22 @@ impl Catalog {
             return Some(&self.guides[idx]);
         }
         None
+    }
+
+    #[cfg(test)]
+    pub fn from_test_parts(mut sites: Vec<SiteProbe>, email_checks: Vec<EmailCheck>) -> Self {
+        for s in &mut sites {
+            s.prepare();
+        }
+        Self {
+            sites,
+            email_checks,
+            guides: Vec::new(),
+            brokers: Vec::new(),
+            authorities: Vec::new(),
+            guide_by_domain: HashMap::new(),
+            guide_by_name: HashMap::new(),
+        }
     }
 
     pub fn find_authority(&self, country: &str) -> Option<&AuthorityInfo> {
