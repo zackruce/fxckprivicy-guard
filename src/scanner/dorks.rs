@@ -30,6 +30,21 @@ fn build_dork(category: &str, label: &str, query: String) -> PrivacyDork {
 pub fn generate_dorks(identity: &IdentityProfile) -> Vec<PrivacyDork> {
     let mut out = Vec::new();
 
+    let location_label = match (
+        identity.state_region.trim(),
+        identity.country.trim(),
+    ) {
+        ("", "") => String::new(),
+        (st, "") => st.to_string(),
+        ("", co) => co.to_string(),
+        (st, co) => format!("{st}, {co}"),
+    };
+    let primary_loc = if !identity.state_region.trim().is_empty() {
+        identity.state_region.trim()
+    } else {
+        identity.country.trim()
+    };
+
     for name in &identity.full_names {
         let n = name.trim();
         if n.is_empty() {
@@ -45,6 +60,13 @@ pub fn generate_dorks(identity: &IdentityProfile) -> Vec<PrivacyDork> {
             &format!("Data brokers & directories for \"{n}\""),
             format!("\"{n}\" (site:spokeo.com OR site:whitepages.com OR site:truecaller.com OR site:linkedin.com OR site:scribd.com)"),
         ));
+        if !primary_loc.is_empty() {
+            out.push(build_dork(
+                "Location Exposure",
+                &format!("Local directories & public records for \"{n}\" ({location_label})"),
+                format!("\"{n}\" \"{primary_loc}\" (site:whitepages.com OR site:spokeo.com OR site:truepeoplesearch.com OR site:linkedin.com OR filetype:pdf)"),
+            ));
+        }
     }
 
     for email in &identity.emails {
@@ -154,5 +176,28 @@ mod tests {
         assert!(dorks.iter().any(|d| d.query.contains("+919876543210")));
         assert!(dorks.iter().any(|d| d.query.contains("filetype:pdf")));
         assert!(dorks.iter().any(|d| d.query.contains("demo@example.com")));
+        assert!(
+            dorks
+                .iter()
+                .any(|d| d.category == "Location Exposure" && d.query.contains("\"Delhi\"")),
+            "state_region should generate location-scoped dork"
+        );
+
+        let country_only = IdentityProfile {
+            full_names: vec!["Jane Doe".into()],
+            country: "Canada".into(),
+            ..Default::default()
+        };
+        let dorks_ca = generate_dorks(&country_only);
+        assert!(dorks_ca
+            .iter()
+            .any(|d| d.category == "Location Exposure" && d.query.contains("\"Canada\"")));
+
+        let no_loc = IdentityProfile {
+            full_names: vec!["Jane Doe".into()],
+            ..Default::default()
+        };
+        let dorks_none = generate_dorks(&no_loc);
+        assert!(!dorks_none.iter().any(|d| d.category == "Location Exposure"));
     }
 }

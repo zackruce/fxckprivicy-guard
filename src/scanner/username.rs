@@ -1,9 +1,12 @@
 use crate::catalog::{Catalog, SiteProbe};
-use crate::models::{Confidence, Decision, Finding, FindingKind, ItemStatus};
+use crate::models::{
+    Confidence, Decision, Finding, FindingKind, ItemStatus, VerificationStatus,
+};
 use crate::net_guard::{
     percent_encode_url_component, read_text_bounded, ssrf_safe_redirect_policy,
     MAX_PROBE_BODY_BYTES,
 };
+use crate::url_guard::validate_http_url;
 use crate::vault::{enrich_finding, make_finding_id};
 use chrono::Utc;
 use regex::Regex;
@@ -146,7 +149,7 @@ fn preset_limit(preset: ScanPreset) -> usize {
 /// Non-allocating count of sites matching `opts` (identical to `select_sites(catalog, opts).len()`).
 pub fn count_selected_sites(catalog: &Catalog, opts: &UsernameScanOptions) -> usize {
     catalog
-        .sites
+        .sites()
         .iter()
         .filter(|s| site_matches_opts(s, opts))
         .take(preset_limit(opts.preset))
@@ -155,7 +158,7 @@ pub fn count_selected_sites(catalog: &Catalog, opts: &UsernameScanOptions) -> us
 
 pub fn select_site_indices(catalog: &Catalog, opts: &UsernameScanOptions) -> Vec<usize> {
     catalog
-        .sites
+        .sites()
         .iter()
         .enumerate()
         .filter(|(_, s)| site_matches_opts(s, opts))
@@ -167,7 +170,7 @@ pub fn select_site_indices(catalog: &Catalog, opts: &UsernameScanOptions) -> Vec
 #[cfg(test)]
 pub fn select_sites<'a>(catalog: &'a Catalog, opts: &UsernameScanOptions) -> Vec<&'a SiteProbe> {
     catalog
-        .sites
+        .sites()
         .iter()
         .filter(|s| site_matches_opts(s, opts))
         .take(preset_limit(opts.preset))
@@ -302,7 +305,7 @@ where
             if cancel.load(Ordering::Relaxed) {
                 break 'outer;
             }
-            let site = &catalog.sites[site_idx];
+            let site = &catalog.sites()[site_idx];
             if let Some(re) = &site.compiled_regex
                 && !re.is_match(&username)
             {
@@ -340,7 +343,7 @@ where
                 if cancel_c.load(Ordering::Relaxed) {
                     return None;
                 }
-                let site = &catalog_c.sites[site_idx];
+                let site = &catalog_c.sites()[site_idx];
                 let (_status, profile_url, body) =
                     check_single_probe(&client_c, site, &user_c).await?;
 
@@ -392,6 +395,9 @@ where
                         decision: Decision::Pending,
                         status: ItemStatus::Open,
                         discovered_at: now_c,
+                        last_seen_at: None,
+                        last_verified_at: None,
+                        verification_status: None,
                     },
                     &catalog_c,
                 ))
@@ -420,6 +426,104 @@ where
     }
 
     out
+}
+
+/// Runs a targeted deletion re-verification probe for a single `Finding`.
+/// Reuses `check_single_probe` for matched catalog sites, or falls back to a direct HTTP
+/// reachability check on `finding.url`.
+pub async fn verify_finding_deletion(
+    client: &Client,
+    catalog: &Catalog,
+    finding: &Finding,
+) -> VerificationStatus {
+    let domain_low = finding.domain.trim().to_lowercase();
+    let plat_low = finding.platform.trim().to_lowercase();
+
+    if finding.kind == FindingKind::Username && !finding.identifier.trim().is_empty() {
+        let matched_site = catalog.sites().iter().find(|s| {
+            (!domain_low.is_empty() && s.domain.eq_ignore_ascii_case(&domain_low))
+                || (!plat_low.is_empty() && s.name.eq_ignore_ascii_case(&plat_low))
+        });
+
+        if let Some(site) = matched_site {
+            let encoded_user = percent_encode_url_component(&finding.identifier);
+            let target_url = site
+                .probe_url
+                .as_deref()
+                .unwrap_or(&site.url_template)
+                .replace("{username}", &encoded_user);
+            // Distinguish network/5xx errors from confirmed absence
+            match client.get(&target_url).send().await {
+                Err(_) => return VerificationStatus::ProbeError,
+                Ok(resp) if resp.status().is_server_error() => {
+                    return VerificationStatus::ProbeError;
+                }
+                Ok(_) => {}
+            }
+            return if check_single_probe(client, site, &finding.identifier)
+                .await
+                .is_some()
+            {
+                VerificationStatus::StillPresent
+            } else {
+                VerificationStatus::VerifiedGone
+            };
+        }
+    }
+
+    if let Ok(valid_url) = validate_http_url(&finding.url) {
+        match client.get(&valid_url).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 404 || code == 410 {
+                    VerificationStatus::VerifiedGone
+                } else if (200..400).contains(&code) {
+                    VerificationStatus::StillPresent
+                } else {
+                    VerificationStatus::ProbeError
+                }
+            }
+            Err(_) => VerificationStatus::ProbeError,
+        }
+    } else {
+        VerificationStatus::ProbeError
+    }
+}
+
+/// Rate-limited batch deletion re-verification for a list of findings.
+pub async fn verify_findings_batch<F>(
+    catalog: Arc<Catalog>,
+    findings: Vec<Finding>,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Vec<(String, VerificationStatus)>
+where
+    F: FnMut(usize, usize),
+{
+    let total = findings.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let client = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(Duration::from_secs(10))
+        .redirect(ssrf_safe_redirect_policy(5))
+        .build()
+        .unwrap_or_else(|_| Client::new());
+
+    let mut results = Vec::with_capacity(total);
+    for (idx, f) in findings.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let status = verify_finding_deletion(&client, &catalog, f).await;
+        results.push((f.id.clone(), status));
+        on_progress(idx + 1, total);
+        if idx + 1 < total && !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    results
 }
 
 #[cfg(test)]
@@ -654,6 +758,74 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_millis(200),
             "check_single_probe should return immediately on 404 without waiting for body"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn targeted_deletion_verification_classifies_gone_present_and_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/gone/") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.contains("/alive/") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let catalog = Catalog::from_test_parts(Vec::new(), Vec::new());
+        let client = Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+
+        let mk = |url: String| Finding {
+            id: "test".into(),
+            kind: FindingKind::WebTrace,
+            identifier: "alice".into(),
+            platform: "Test".into(),
+            domain: "test.example".into(),
+            url,
+            sources: vec![],
+            metadata: String::new(),
+            confidence: Confidence::High,
+            is_nsfw: false,
+            deletion_url: String::new(),
+            export_url: String::new(),
+            deactivate_url: String::new(),
+            difficulty: String::new(),
+            deletion_notes: String::new(),
+            decision: Decision::Delete,
+            status: ItemStatus::Open,
+            discovered_at: "2026-12-22".into(),
+            last_seen_at: None,
+            last_verified_at: None,
+            verification_status: None,
+        };
+
+        assert_eq!(
+            verify_finding_deletion(&client, &catalog, &mk(format!("http://{addr}/gone/alice"))).await,
+            VerificationStatus::VerifiedGone
+        );
+        assert_eq!(
+            verify_finding_deletion(&client, &catalog, &mk(format!("http://{addr}/alive/alice"))).await,
+            VerificationStatus::StillPresent
+        );
+        assert_eq!(
+            verify_finding_deletion(&client, &catalog, &mk(format!("http://{addr}/err/alice"))).await,
+            VerificationStatus::ProbeError
         );
         server.abort();
     }

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -113,6 +114,23 @@ impl ItemStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationStatus {
+    VerifiedGone,
+    StillPresent,
+    ProbeError,
+}
+
+impl VerificationStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::VerifiedGone => "Verified Gone",
+            Self::StillPresent => "Still Present",
+            Self::ProbeError => "Probe Error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
@@ -142,6 +160,12 @@ pub struct Finding {
     pub status: ItemStatus,
     #[serde(default)]
     pub discovered_at: String,
+    #[serde(default)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_verified_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub verification_status: Option<VerificationStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +310,30 @@ impl Default for AiConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSnapshot {
+    pub timestamp: DateTime<Utc>,
+    pub overall_score: u8,
+    pub finding_count: usize,
+    pub active_broker_count: usize,
+    #[serde(default)]
+    pub finding_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanDelta {
+    pub from_timestamp: DateTime<Utc>,
+    pub to_timestamp: DateTime<Utc>,
+    pub from_score: u8,
+    pub to_score: u8,
+    pub score_delta: i16,
+    pub new: Vec<String>,
+    pub resolved: Vec<String>,
+    pub reappeared_after_deletion: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrivacyVault {
     #[serde(default)]
@@ -304,4 +352,6 @@ pub struct PrivacyVault {
     pub imap: ImapConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default)]
+    pub scan_history: Vec<ScanSnapshot>,
 }

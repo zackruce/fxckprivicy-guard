@@ -188,6 +188,9 @@ async fn check_xposedornot(
                 decision: Decision::Pending,
                 status: ItemStatus::Open,
                 discovered_at: now.to_string(),
+                last_seen_at: None,
+                last_verified_at: None,
+                verification_status: None,
             });
         }
     }
@@ -227,6 +230,9 @@ async fn check_xposedornot(
                     decision: Decision::Pending,
                     status: ItemStatus::Open,
                     discovered_at: now.to_string(),
+                    last_seen_at: None,
+                    last_verified_at: None,
+                    verification_status: None,
                 });
             }
         }
@@ -268,7 +274,7 @@ async fn run_email_and_breach_scan_with_base(
         }
 
         // Run all email probes with bounded JoinSet concurrency
-        for probe in &catalog.email_checks {
+        for probe in catalog.email_checks() {
             while join_set.len() > EMAIL_PROBE_CONCURRENCY {
                 if let Some(Ok(mut items)) = join_set.join_next().await {
                     for f in items.drain(..) {
@@ -304,6 +310,9 @@ async fn run_email_and_breach_scan_with_base(
                         decision: Decision::Pending,
                         status: ItemStatus::Open,
                         discovered_at: now_c,
+                        last_seen_at: None,
+                        last_verified_at: None,
+                        verification_status: None,
                     }]
                 } else {
                     Vec::new()
