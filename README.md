@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/zackruce/fxckprivicy-guard/actions/workflows/ci.yml"><img src="https://github.com/zackruce/fxckprivicy-guard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/version-v0.2.0-0d9488?style=flat" alt="Version v0.2.0" />
+  <img src="https://img.shields.io/badge/version-v0.2.1-0d9488?style=flat" alt="Version v0.2.1" />
   <img src="https://img.shields.io/badge/Rust-2024-f97316?logo=rust&logoColor=white" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-2dd4bf" alt="eframe / egui" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local--First-34d399" alt="100% Local-First" />

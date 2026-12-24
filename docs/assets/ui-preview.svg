@@ -24,7 +24,7 @@
     <circle cx="22" cy="20" r="5.5" fill="#f87171"/>
     <circle cx="40" cy="20" r="5.5" fill="#fbbf24"/>
     <circle cx="58" cy="20" r="5.5" fill="#34d399"/>
-    <text x="82" y="24" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">FxckPrivicy Guard v0.2.0 — Privacy Control Suite (Sample Demo Data)</text>
+    <text x="82" y="24" fill="#94a3b8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600">FxckPrivicy Guard v0.2.1 — Privacy Control Suite (Sample Demo Data)</text>
 
     <!-- Titlebar Right Pills -->
     <rect x="926" y="10" width="126" height="20" rx="10" fill="#131c2e" stroke="#23324a"/>
