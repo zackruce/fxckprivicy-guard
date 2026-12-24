@@ -1,13 +1,19 @@
 use crate::models::{
     AiConfig, BrokerStatus, Confidence, Decision, Finding, FindingKind, ItemStatus, PrivacyVault,
 };
-use crate::net_guard::{read_bytes_strict, read_text_bounded, MAX_API_JSON_BYTES, MAX_ERROR_BODY_BYTES};
+use crate::net_guard::{read_bytes_strict, read_text_bounded, MAX_API_JSON_BYTES};
 use crate::url_guard::{format_markdown_link, validate_http_url};
 use anyhow::Result;
 use chrono::Utc;
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::Duration;
+use url::{Host, Url};
+
+const AI_MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const AI_MAX_ERROR_SNIPPET_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RiskSummary {
@@ -102,6 +108,26 @@ pub fn compute_risk_summary(vault: &PrivacyVault) -> RiskSummary {
     }
 }
 
+/// Neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r` after optional
+/// leading spaces) by prepending a single quote `'`, then applies RFC 4180 CSV quoting.
+pub fn neutralize_and_escape_csv_cell(cell: &str) -> String {
+    let trimmed_spaces = cell.trim_start_matches(' ');
+    let needs_prefix = trimmed_spaces
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+    let safe = if needs_prefix {
+        format!("'{cell}")
+    } else {
+        cell.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
 pub fn render_csv_findings(findings: &[&Finding]) -> String {
     let mut out = String::from(
         "confidence,kind,identifier,platform,domain,url,deletion_url,difficulty,decision,status,discovered_at,metadata\n",
@@ -123,13 +149,7 @@ pub fn render_csv_findings(findings: &[&Finding]) -> String {
         ];
         let escaped: Vec<String> = row
             .iter()
-            .map(|c| {
-                if c.contains(',') || c.contains('"') || c.contains('\n') || c.contains('\r') {
-                    format!("\"{}\"", c.replace('"', "\"\""))
-                } else {
-                    (*c).to_string()
-                }
-            })
+            .map(|c| neutralize_and_escape_csv_cell(c))
             .collect();
         out.push_str(&escaped.join(","));
         out.push('\n');
@@ -463,10 +483,94 @@ pub fn generate_offline_ai_summary(vault: &PrivacyVault) -> String {
     lines.join("\n")
 }
 
+/// Validates a BYO AI endpoint URL:
+/// - Accepts `https://` for any valid host.
+/// - Accepts `http://` ONLY for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`, or `IpAddr::is_loopback()`).
+/// - Rejects non-HTTP schemes, missing hosts, remote `http://`, control chars, and embedded credentials.
+pub fn validate_ai_endpoint(raw: &str) -> Result<Url> {
+    if raw.chars().any(|c| c.is_control()) {
+        anyhow::bail!("AI endpoint URL contains control characters.");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("AI endpoint URL is empty.");
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| anyhow::anyhow!("Invalid AI endpoint URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("AI endpoint URL must not contain embedded credentials; use the API Key field instead.");
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("AI endpoint URL is missing a valid host."))?;
+
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" => {
+            let is_loopback = match host {
+                Host::Domain(d) => {
+                    let low = d.to_ascii_lowercase();
+                    low == "localhost" || low.ends_with(".localhost")
+                }
+                Host::Ipv4(v4) => IpAddr::V4(v4).is_loopback(),
+                Host::Ipv6(v6) => IpAddr::V6(v6).is_loopback(),
+            };
+            if is_loopback {
+                Ok(parsed)
+            } else {
+                anyhow::bail!(
+                    "Remote BYO AI endpoints must use https:// (plain http:// is allowed only for loopback hosts like localhost or 127.0.0.1)."
+                )
+            }
+        }
+        other => anyhow::bail!(
+            "Unsupported AI endpoint scheme '{other}' (only https:// or loopback http:// is allowed)."
+        ),
+    }
+}
+
+/// Sanitizes control characters/newlines and truncates an error snippet on a valid UTF-8 boundary.
+pub fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_space = false;
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || ch == '\n' || ch == '\r' || ch == '\t' {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if prev_space || cleaned.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        cleaned.push(mapped);
+        count += 1;
+    }
+
+    let trimmed = cleaned.trim_end();
+    if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub async fn generate_byo_ai_narrative(vault: &PrivacyVault, ai: &AiConfig) -> Result<String> {
     if ai.endpoint.trim().is_empty() || ai.model.trim().is_empty() {
         anyhow::bail!("AI endpoint and model are required (or use built-in offline assessment).");
     }
+    let validated_url = validate_ai_endpoint(&ai.endpoint)?;
+
     let risk = compute_risk_summary(vault);
     let digest: Vec<String> = vault
         .findings
@@ -496,9 +600,12 @@ grouped into Immediate Risks, Scrub Before Delete, Easy Wins, and Data Broker/Se
         digest.join("\n")
     );
 
-    let client = Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .redirect(Policy::none())
+        .build()?;
 
-    let mut req = client.post(ai.endpoint.trim()).json(&ChatReq {
+    let mut req = client.post(validated_url).json(&ChatReq {
         model: ai.model.trim(),
         messages: vec![
             ChatMsg {
@@ -518,10 +625,17 @@ grouped into Immediate Risks, Scrub Before Delete, Easy Wins, and Data Broker/Se
     }
 
     let resp = req.send().await?;
+    if resp.status().is_redirection() {
+        let code = resp.status();
+        anyhow::bail!(
+            "AI endpoint returned redirect ({code}); HTTP redirects are disabled for BYO AI endpoints to protect your API key and findings."
+        );
+    }
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
-        anyhow::bail!("AI endpoint returned {code}: {body}");
+        let body = read_text_bounded(resp, AI_MAX_ERROR_BODY_BYTES).await;
+        let snippet = sanitize_error_snippet(&body, AI_MAX_ERROR_SNIPPET_CHARS);
+        anyhow::bail!("AI endpoint returned {code}: {snippet}");
     }
 
     let raw_bytes = read_bytes_strict(resp, MAX_API_JSON_BYTES).await?;
@@ -562,6 +676,9 @@ mod tests {
             decision: Decision::Pending,
             status: ItemStatus::Open,
             discovered_at: "2026-12-14".into(),
+            last_seen_at: None,
+            last_verified_at: None,
+            verification_status: None,
         });
 
         let summary = compute_risk_summary(&vault);
@@ -597,6 +714,9 @@ mod tests {
             decision: Decision::Pending,
             status: ItemStatus::Open,
             discovered_at: "2026-12-15".into(),
+            last_seen_at: None,
+            last_verified_at: None,
+            verification_status: None,
         });
         let html_xss = render_html_report(&vault);
         assert!(!html_xss.contains("javascript:alert"));
@@ -624,6 +744,9 @@ mod tests {
             decision: Decision::Pending,
             status: ItemStatus::Open,
             discovered_at: "2026-12-22".into(),
+            last_seen_at: None,
+            last_verified_at: None,
+            verification_status: None,
         });
         let md_safe = render_markdown_report(&vault);
         assert!(md_safe.contains("[Profile](https://en.wikipedia.org/wiki/User_%28test%29)"));
@@ -633,6 +756,92 @@ mod tests {
 
         let json = render_json_report(&vault);
         assert!(json.contains("\"generator\": \"FxckPrivicy Guard\""));
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_prefixes_with_quotes_and_commas() {
+        assert_eq!(neutralize_and_escape_csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(neutralize_and_escape_csv_cell("+1+1"), "'+1+1");
+        assert_eq!(neutralize_and_escape_csv_cell("-2+3"), "'-2+3");
+        assert_eq!(neutralize_and_escape_csv_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(neutralize_and_escape_csv_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(neutralize_and_escape_csv_cell("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(neutralize_and_escape_csv_cell("  =HYPERLINK(\"a\",\"b\")"), "\"'  =HYPERLINK(\"\"a\"\",\"\"b\"\")\"");
+        assert_eq!(neutralize_and_escape_csv_cell("https://example.com"), "https://example.com");
+    }
+
+    #[test]
+    fn validate_ai_endpoint_enforces_https_and_loopback_rules() {
+        assert!(validate_ai_endpoint("https://api.openai.com/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://localhost:11434/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://LOCALHOST:1234/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://127.0.0.1:8080/v1/chat/completions").is_ok());
+        assert!(validate_ai_endpoint("http://[::1]:11434/v1/chat/completions").is_ok());
+
+        assert!(validate_ai_endpoint("http://api.openai.com/v1/chat/completions").is_err());
+        assert!(validate_ai_endpoint("http://10.0.0.5:11434/v1/chat/completions").is_err());
+        assert!(validate_ai_endpoint("file:///etc/passwd").is_err());
+        assert!(validate_ai_endpoint("https://user:pass@api.openai.com/v1").is_err());
+        assert!(validate_ai_endpoint("https://api.openai.com/\r\nx").is_err());
+    }
+
+    #[test]
+    fn sanitize_error_snippet_bounds_multibyte_utf8_and_newlines() {
+        let raw = format!("err\r\nline2\t{}", "é".repeat(400));
+        let clean = sanitize_error_snippet(&raw, 300);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(clean.ends_with("..."));
+        assert!(clean.chars().count() <= 303);
+    }
+
+    #[tokio::test]
+    async fn byo_ai_client_blocks_redirects_and_truncates_error_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1st request: 302 redirect
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // 2nd request: 500 with huge multiline body
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let big_err = format!("BAD\n{}", "X".repeat(10_000));
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    big_err.len(),
+                    big_err
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let vault = PrivacyVault::default();
+        let ai = AiConfig {
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            model: "local-test".into(),
+            api_key: "sk-secret".into(),
+        };
+
+        let err1 = generate_byo_ai_narrative(&vault, &ai).await.unwrap_err();
+        assert!(err1.to_string().contains("redirects are disabled"));
+
+        let err2 = generate_byo_ai_narrative(&vault, &ai).await.unwrap_err();
+        assert!(err2.to_string().len() < 400);
+        assert!(!err2.to_string().contains('\n'));
+
+        server.await.unwrap();
     }
 
     #[tokio::test]

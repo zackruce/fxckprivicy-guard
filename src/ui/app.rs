@@ -1,40 +1,52 @@
 use crate::actions::ai_report::{
     compute_risk_summary, generate_byo_ai_narrative, generate_offline_ai_summary,
     render_csv_findings, render_html_report, render_json_report, render_markdown_report,
-    RiskSummary,
+    sanitize_error_snippet, RiskSummary,
 };
-use crate::actions::broker_mailer::{build_erasure_email, build_mailto_url, send_erasure_email};
+use crate::actions::broker_mailer::{
+    broker_overdue_days, build_erasure_email, build_escalation_email, build_escalation_mailto,
+    build_mailto_url, resolve_sender_email, send_erasure_email,
+};
 use crate::catalog::Catalog;
-use crate::connectors::archive_viewer::{import_browser_passwords_csv, inspect_data_archive};
+use crate::connectors::archive_viewer::{
+    import_browser_passwords_csv, inspect_data_archive_with_progress,
+};
 use crate::connectors::imap_inbox::scan_imap_signups;
+use crate::fs_safe::write_private_atomic;
 use crate::models::{
-    BrokerRecord, BrokerStatus, Confidence, Decision, Finding, FindingKind, ItemStatus,
-    PrivacyVault,
+    ArchiveSummary, BrokerRecord, BrokerStatus, Confidence, Decision, Finding, FindingKind,
+    ItemStatus, PrivacyVault, VerificationStatus,
 };
 use crate::scanner::dorks::{generate_dorks, search_removal_tools, PrivacyDork};
 use crate::scanner::email_breach::run_email_and_breach_scan;
 use crate::scanner::username::{
-    count_selected_sites, run_username_scan, ScanPreset, UsernameScanOptions,
+    count_selected_sites, run_username_scan, verify_findings_batch, ScanPreset, UsernameScanOptions,
 };
 use crate::ui::theme::{
     accent_button, apply_theme, card_frame, danger_button, pill, section_header, subcard_frame,
     Palette,
 };
 use crate::url_guard::validate_external_url;
-use crate::vault::{save_vault, upsert_finding};
+use crate::vault::{
+    add_manual_finding, apply_verification_result, compute_latest_delta, delete_finding_by_id,
+    record_scan_snapshot, save_vault, upsert_findings_batch,
+};
 use chrono::Utc;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
 
-const VAULT_ROW_HEIGHT: f32 = 104.0;
-const BROKER_ROW_HEIGHT: f32 = 82.0;
+const VAULT_ROW_HEIGHT: f32 = 112.0;
+const BROKER_ROW_HEIGHT: f32 = 110.0;
 const NARRATIVE_DEBOUNCE: Duration = Duration::from_millis(250);
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const BATCH_SMTP_CIRCUIT_BREAKER: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -70,6 +82,80 @@ impl VaultSort {
 enum ReportPreviewMode {
     Markdown,
     Json,
+}
+
+#[derive(Debug, Clone)]
+enum PendingConfirm {
+    SendSmtp(usize),
+    BatchSmtp {
+        indices: Vec<usize>,
+        delay_secs: u64,
+    },
+    BulkMarkDelete(Vec<usize>),
+    BulkMarkNotMine(Vec<usize>),
+    RemoveArchive(usize),
+    DeleteFinding {
+        id: String,
+        platform: String,
+    },
+}
+
+struct AddFindingDraft {
+    open: bool,
+    kind: FindingKind,
+    identifier: String,
+    platform: String,
+    url: String,
+    metadata: String,
+    is_nsfw: bool,
+}
+
+impl Default for AddFindingDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind: FindingKind::Username,
+            identifier: String::new(),
+            platform: String::new(),
+            url: String::new(),
+            metadata: String::new(),
+            is_nsfw: false,
+        }
+    }
+}
+
+/// Panic-safe RAII guard ensuring `GuardApp.busy` is always released if a worker task panics.
+struct WorkerGuard {
+    tx: Sender<WorkerMsg>,
+    ctx: Option<egui::Context>,
+    job_id: u64,
+    active: bool,
+}
+
+impl WorkerGuard {
+    fn new(tx: Sender<WorkerMsg>, ctx: Option<egui::Context>, job_id: u64) -> Self {
+        Self {
+            tx,
+            ctx,
+            job_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.tx.send(WorkerMsg::JobPanicked(self.job_id));
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 fn difficulty_rank(difficulty: &str) -> u8 {
@@ -113,10 +199,12 @@ struct VaultFilterKey {
     vault_sort: VaultSort,
     hide_false_positives: bool,
     only_open_items: bool,
+    only_nsfw: bool,
+    only_has_guide: bool,
+    only_delta: bool,
 }
 
 struct BrokerSearchKey {
-    region_low: String,
     name_low: String,
     category_low: String,
     email_low: String,
@@ -125,9 +213,12 @@ struct BrokerSearchKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrokerFilterKey {
+    vault_version: u64,
     search_low: String,
     region: String,
     email_only: bool,
+    status_filter: Option<BrokerStatus>,
+    overdue_only: bool,
 }
 
 struct UiViewCache {
@@ -138,12 +229,16 @@ struct UiViewCache {
     risk_summary: RiskSummary,
     kind_counts: [usize; 6],
     valid_findings_total: usize,
+    delta_new_ids: HashSet<String>,
+    delta_reappeared_ids: HashSet<String>,
+    delta_resolved_count: usize,
 
     vault_keys_version: Option<u64>,
     vault_keys: Vec<FindingSearchKey>,
     vault_filter_key: Option<VaultFilterKey>,
     vault_filtered: Vec<usize>,
 
+    broker_keys_loaded: bool,
     broker_keys: Vec<BrokerSearchKey>,
     broker_id_to_idx: HashMap<String, usize>,
     broker_filter_key: Option<BrokerFilterKey>,
@@ -161,20 +256,7 @@ struct UiViewCache {
 }
 
 impl UiViewCache {
-    fn new(catalog: &Catalog) -> Self {
-        let mut broker_keys = Vec::with_capacity(catalog.brokers.len());
-        let mut broker_id_to_idx = HashMap::with_capacity(catalog.brokers.len());
-        for (idx, b) in catalog.brokers.iter().enumerate() {
-            broker_id_to_idx.insert(b.id.clone(), idx);
-            broker_keys.push(BrokerSearchKey {
-                region_low: b.region.to_lowercase(),
-                name_low: b.name.to_lowercase(),
-                category_low: b.category.to_lowercase(),
-                email_low: b.email.to_lowercase(),
-                has_email: !b.email.trim().is_empty(),
-            });
-        }
-
+    fn new() -> Self {
         Self {
             site_count_key: None,
             site_count: 0,
@@ -182,12 +264,16 @@ impl UiViewCache {
             risk_summary: compute_risk_summary(&PrivacyVault::default()),
             kind_counts: [0; 6],
             valid_findings_total: 1,
+            delta_new_ids: HashSet::new(),
+            delta_reappeared_ids: HashSet::new(),
+            delta_resolved_count: 0,
             vault_keys_version: None,
             vault_keys: Vec::new(),
             vault_filter_key: None,
             vault_filtered: Vec::new(),
-            broker_keys,
-            broker_id_to_idx,
+            broker_keys_loaded: false,
+            broker_keys: Vec::new(),
+            broker_id_to_idx: HashMap::new(),
             broker_filter_key: None,
             broker_filtered: Vec::new(),
             erasure_preview_key: None,
@@ -198,6 +284,25 @@ impl UiViewCache {
             report_text: String::new(),
             narrative_dirty_since: None,
         }
+    }
+
+    fn ensure_broker_keys(&mut self, catalog: &Catalog) {
+        if self.broker_keys_loaded {
+            return;
+        }
+        let brokers = catalog.brokers();
+        self.broker_keys.reserve(brokers.len());
+        self.broker_id_to_idx.reserve(brokers.len());
+        for (idx, b) in brokers.iter().enumerate() {
+            self.broker_id_to_idx.insert(b.id.clone(), idx);
+            self.broker_keys.push(BrokerSearchKey {
+                name_low: b.name.to_lowercase(),
+                category_low: b.category.to_lowercase(),
+                email_low: b.email.to_lowercase(),
+                has_email: !b.email.trim().is_empty(),
+            });
+        }
+        self.broker_keys_loaded = true;
     }
 
     fn estimated_site_count(&mut self, catalog: &Catalog, opts: &UsernameScanOptions) -> usize {
@@ -224,6 +329,19 @@ impl UiViewCache {
         }
         self.kind_counts = counts;
         self.valid_findings_total = valid_total.max(1);
+
+        self.delta_new_ids.clear();
+        self.delta_reappeared_ids.clear();
+        self.delta_resolved_count = 0;
+        if let Some(delta) = compute_latest_delta(vault) {
+            for id in delta.new {
+                self.delta_new_ids.insert(id);
+            }
+            for id in delta.reappeared_after_deletion {
+                self.delta_reappeared_ids.insert(id);
+            }
+            self.delta_resolved_count = delta.resolved.len();
+        }
         self.metrics_version = Some(vault_version);
     }
 
@@ -248,7 +366,7 @@ impl UiViewCache {
     #[allow(clippy::too_many_arguments)]
     fn ensure_vault_filtered(
         &mut self,
-        findings: &[Finding],
+        vault: &PrivacyVault,
         vault_version: u64,
         search: &str,
         filter_conf: &Option<Confidence>,
@@ -258,6 +376,9 @@ impl UiViewCache {
         vault_sort: VaultSort,
         hide_false_positives: bool,
         only_open_items: bool,
+        only_nsfw: bool,
+        only_has_guide: bool,
+        only_delta: bool,
     ) -> &[usize] {
         let search_low = search.to_lowercase();
         let key = VaultFilterKey {
@@ -270,14 +391,21 @@ impl UiViewCache {
             vault_sort,
             hide_false_positives,
             only_open_items,
+            only_nsfw,
+            only_has_guide,
+            only_delta,
         };
         if self.vault_filter_key.as_ref() == Some(&key) {
             return &self.vault_filtered;
         }
 
-        self.ensure_vault_keys(findings, vault_version);
+        self.ensure_vault_metrics(vault, vault_version);
+        self.ensure_vault_keys(&vault.findings, vault_version);
 
+        let findings = &vault.findings;
         let keys = &self.vault_keys;
+        let delta_new = &self.delta_new_ids;
+        let delta_reappeared = &self.delta_reappeared_ids;
         let mut indices: Vec<usize> = findings
             .iter()
             .enumerate()
@@ -286,6 +414,18 @@ impl UiViewCache {
                     return false;
                 }
                 if only_open_items && f.status != ItemStatus::Open {
+                    return false;
+                }
+                if only_nsfw && !f.is_nsfw {
+                    return false;
+                }
+                if only_has_guide && f.deletion_url.trim().is_empty() {
+                    return false;
+                }
+                if only_delta
+                    && !delta_new.contains(&f.id)
+                    && !delta_reappeared.contains(&f.id)
+                {
                     return false;
                 }
                 if let Some(c) = filter_conf
@@ -359,31 +499,48 @@ impl UiViewCache {
         &self.vault_filtered
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_brokers_filtered(
         &mut self,
+        catalog: &Catalog,
+        vault: &PrivacyVault,
+        vault_version: u64,
         search: &str,
         region: &str,
         email_only: bool,
+        status_filter: &Option<BrokerStatus>,
+        overdue_only: bool,
     ) -> &[usize] {
+        self.ensure_broker_keys(catalog);
         let search_low = search.to_lowercase();
         let key = BrokerFilterKey {
+            vault_version: if status_filter.is_some() || overdue_only {
+                vault_version
+            } else {
+                0
+            },
             search_low: search_low.clone(),
             region: region.to_string(),
             email_only,
+            status_filter: status_filter.clone(),
+            overdue_only,
         };
         if self.broker_filter_key.as_ref() == Some(&key) {
             return &self.broker_filtered;
         }
 
+        let brokers = catalog.brokers();
+        let today = Utc::now().date_naive();
         self.broker_filtered = self
             .broker_keys
             .iter()
             .enumerate()
-            .filter(|(_, bk)| {
+            .filter(|&(idx, bk)| {
+                let b = &brokers[idx];
                 if email_only && !bk.has_email {
                     return false;
                 }
-                if region != "all" && bk.region_low != region {
+                if !Catalog::broker_matches_jurisdiction(b, region) {
                     return false;
                 }
                 if !search_low.is_empty()
@@ -393,9 +550,25 @@ impl UiViewCache {
                 {
                     return false;
                 }
+                let rec = vault.broker_records.get(&b.id);
+                if let Some(st_filter) = status_filter {
+                    let current = rec
+                        .map(|r| &r.status)
+                        .unwrap_or(&BrokerStatus::NotSent);
+                    if current != st_filter {
+                        return false;
+                    }
+                }
+                if overdue_only {
+                    let is_overdue = rec
+                        .and_then(|r| broker_overdue_days(b, r, today))
+                        .is_some();
+                    if !is_overdue {
+                        return false;
+                    }
+                }
                 true
             })
-            .take(150)
             .map(|(idx, _)| idx)
             .collect();
         self.broker_filter_key = Some(key);
@@ -410,15 +583,15 @@ impl UiViewCache {
         identity_version: u64,
     ) -> Option<&(String, String)> {
         let bid = selected_broker_id?;
-        let key = (
-            bid.to_string(),
-            identity_version,
-            vault.smtp.username.clone(),
-        );
+        self.ensure_broker_keys(catalog);
+        let sender = resolve_sender_email(&vault.smtp, &vault.identity);
+        let key = (bid.to_string(), identity_version, sender.to_string());
         if self.erasure_preview_key.as_ref() != Some(&key) {
-            self.erasure_preview = self.broker_id_to_idx.get(bid).map(|&idx| {
-                build_erasure_email(&catalog.brokers[idx], &vault.identity, &vault.smtp.username)
-            });
+            let brokers = catalog.brokers();
+            self.erasure_preview = self
+                .broker_id_to_idx
+                .get(bid)
+                .map(|&idx| build_erasure_email(&brokers[idx], &vault.identity, sender));
             self.erasure_preview_key = Some(key);
         }
         self.erasure_preview.as_ref()
@@ -449,7 +622,6 @@ impl UiViewCache {
             return (&self.report_text, None);
         }
 
-        // Only debounce when exclusively narrative_version changed during active typing
         let only_narrative_changed = self
             .report_key
             .is_some_and(|(vv, _nv, m)| vv == vault_version && m == mode);
@@ -475,12 +647,19 @@ impl UiViewCache {
 
 enum WorkerMsg {
     Log(String),
-    ScanProgress(usize, usize),
-    UsernameScanDone(Vec<Finding>, bool),
-    EmailScanDone(Vec<Finding>),
-    ImapScanDone(Result<Vec<Finding>, String>),
-    BrokerSent(String, Result<(), String>),
-    AiDone(Result<String, String>),
+    ScanProgress(u64, usize, usize),
+    UsernameScanDone(u64, Vec<Finding>, bool),
+    EmailScanDone(u64, Vec<Finding>),
+    ImapScanDone(u64, Result<Vec<Finding>, String>),
+    CsvImportDone(u64, Result<Vec<Finding>, String>),
+    ArchiveInspectDone(u64, Result<ArchiveSummary, String>),
+    VerifyDone(u64, Vec<(String, VerificationStatus)>, bool),
+    BrokerSent(u64, String, Result<(), String>),
+    BatchBrokerProgress(u64, usize, usize, String, Result<(), String>),
+    BatchBrokerDone(u64, usize, usize, bool, bool),
+    AiDone(u64, Result<String, String>),
+    SaveDone(u64, Result<(), String>),
+    JobPanicked(u64),
 }
 
 pub struct GuardApp {
@@ -491,15 +670,28 @@ pub struct GuardApp {
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 
+    corrupt_recovery: Option<(PathBuf, String)>,
+
     dark_mode: bool,
     palette: Palette,
     tab: Tab,
     busy: bool,
     active_job: String,
+    current_job_id: u64,
+    active_job_handle: Option<JoinHandle<()>>,
     cancel_flag: Arc<AtomicBool>,
     progress: (usize, usize),
     logs: Vec<String>,
     toast: Option<(String, bool)>,
+
+    // Debounced async vault persistence
+    vault_dirty_since: Option<Instant>,
+    save_seq: u64,
+    save_in_flight: bool,
+
+    // Confirmation modal & add finding modal
+    pending_confirm: Option<PendingConfirm>,
+    add_finding: AddFindingDraft,
 
     // Identity draft inputs
     new_username: String,
@@ -517,12 +709,21 @@ pub struct GuardApp {
     vault_sort: VaultSort,
     hide_false_positives: bool,
     only_open_items: bool,
+    only_nsfw: bool,
+    only_has_guide: bool,
+    only_delta: bool,
 
     // Broker tab state
     broker_search: String,
     broker_region: String,
     broker_email_only: bool,
+    broker_status_filter: Option<BrokerStatus>,
+    broker_overdue_only: bool,
     selected_broker_id: Option<String>,
+    escalation_broker_id: Option<String>,
+    selected_broker_ids: HashSet<String>,
+    batch_smtp_delay_secs: u64,
+    batch_smtp_cap: usize,
 
     // Archive viewer state
     selected_archive_idx: usize,
@@ -545,12 +746,31 @@ impl GuardApp {
         vault: PrivacyVault,
         vault_path: PathBuf,
         rt: Arc<Runtime>,
+        corrupt_recovery: Option<(PathBuf, String)>,
     ) -> Self {
         let dark_mode = true;
         let palette = apply_theme(&cc.egui_ctx, dark_mode);
-        let cache = UiViewCache::new(&catalog);
+        let cache = UiViewCache::new();
+
+        // Warm embedded catalogs in background without blocking first frame
+        let preload_cat = catalog.clone();
+        let preload_ctx = cc.egui_ctx.clone();
+        rt.spawn_blocking(move || {
+            preload_cat.preload_all();
+            preload_ctx.request_repaint();
+        });
 
         let (tx, rx) = mpsc::channel();
+        let mut logs = vec![
+            "FxckPrivicy Guard initialized locally. Zero telemetry active.".to_string(),
+        ];
+        if let Some((ref backup, ref err)) = corrupt_recovery {
+            logs.push(format!(
+                "Recovered from corrupt vault ({err}). Original backed up to {}",
+                backup.display()
+            ));
+        }
+
         Self {
             catalog,
             vault,
@@ -558,17 +778,23 @@ impl GuardApp {
             rt,
             tx,
             rx,
+            corrupt_recovery,
             dark_mode,
             palette,
             tab: Tab::Dashboard,
             busy: false,
             active_job: String::new(),
+            current_job_id: 0,
+            active_job_handle: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress: (0, 0),
-            logs: vec![
-                "FxckPrivicy Guard initialized locally. Zero telemetry active.".to_string(),
-            ],
+            logs,
             toast: None,
+            vault_dirty_since: None,
+            save_seq: 0,
+            save_in_flight: false,
+            pending_confirm: None,
+            add_finding: AddFindingDraft::default(),
             new_username: String::new(),
             new_email: String::new(),
             new_name: String::new(),
@@ -582,10 +808,19 @@ impl GuardApp {
             vault_sort: VaultSort::Confidence,
             hide_false_positives: true,
             only_open_items: false,
+            only_nsfw: false,
+            only_has_guide: false,
+            only_delta: false,
             broker_search: String::new(),
             broker_region: "all".to_string(),
             broker_email_only: false,
+            broker_status_filter: None,
+            broker_overdue_only: false,
             selected_broker_id: None,
+            escalation_broker_id: None,
+            selected_broker_ids: HashSet::new(),
+            batch_smtp_delay_secs: 4,
+            batch_smtp_cap: 25,
             selected_archive_idx: 0,
             archive_filter: String::new(),
             report_preview: ReportPreviewMode::Markdown,
@@ -606,6 +841,40 @@ impl GuardApp {
 
     fn bump_narrative(&mut self) {
         self.narrative_version = self.narrative_version.wrapping_add(1);
+    }
+
+    fn begin_job(&mut self, label: impl Into<String>) -> (u64, Arc<AtomicBool>) {
+        self.current_job_id = self.current_job_id.wrapping_add(1);
+        self.busy = true;
+        self.active_job = label.into();
+        self.progress = (0, 0);
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        (self.current_job_id, self.cancel_flag.clone())
+    }
+
+    fn finish_job(&mut self) {
+        self.busy = false;
+        self.active_job.clear();
+        self.progress = (0, 0);
+        self.active_job_handle = None;
+    }
+
+    fn cancel_active_job(&mut self) {
+        if !self.busy {
+            return;
+        }
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.active_job_handle.take() {
+            handle.abort();
+        }
+        let job_name = self.active_job.clone();
+        self.current_job_id = self.current_job_id.wrapping_add(1);
+        self.busy = false;
+        self.active_job.clear();
+        self.progress = (0, 0);
+        let msg = format!("Cancelled job: {job_name}");
+        self.push_log(&msg);
+        self.set_toast(msg, false);
     }
 
     fn open_external_url(&mut self, raw: &str, allow_mailto: bool) {
@@ -634,12 +903,52 @@ impl GuardApp {
         }
     }
 
-    fn persist(&mut self) {
-        if let Err(e) = save_vault(&self.vault_path, &self.vault) {
-            let msg = format!("Save error: {e}");
-            self.push_log(&msg);
-            self.set_toast(msg, true);
+    /// Synchronous vault save returning honest `Result` for explicit saves (`Ctrl+S` / `Save Vault`).
+    fn persist_now(&mut self) -> anyhow::Result<()> {
+        match save_vault(&self.vault_path, &self.vault) {
+            Ok(()) => {
+                self.vault_dirty_since = None;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = format!("Save error: {e}");
+                self.push_log(&msg);
+                self.set_toast(msg, true);
+                Err(e)
+            }
         }
+    }
+
+    /// Schedules a debounced asynchronous vault save off the UI thread.
+    fn schedule_save(&mut self) {
+        self.save_seq = self.save_seq.wrapping_add(1);
+        self.vault_dirty_since = Some(Instant::now());
+    }
+
+    fn maybe_flush_debounced_save(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.vault_dirty_since else {
+            return;
+        };
+        if self.save_in_flight {
+            return;
+        }
+        let elapsed = since.elapsed();
+        if elapsed < SAVE_DEBOUNCE {
+            ctx.request_repaint_after(SAVE_DEBOUNCE - elapsed);
+            return;
+        }
+        self.vault_dirty_since = None;
+        self.save_in_flight = true;
+        let seq = self.save_seq;
+        let path = self.vault_path.clone();
+        let vault_snapshot = self.vault.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let res = save_vault(&path, &vault_snapshot).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerMsg::SaveDone(seq, res));
+            ctx_c.request_repaint();
+        });
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -647,8 +956,7 @@ impl GuardApp {
         if !ctrl {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-            self.persist();
+        if ctx.input(|i| i.key_pressed(egui::Key::S)) && self.persist_now().is_ok() {
             self.push_log("Vault saved locally.");
             self.set_toast("Vault saved locally.", false);
         }
@@ -672,16 +980,38 @@ impl GuardApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 WorkerMsg::Log(s) => self.push_log(s),
-                WorkerMsg::ScanProgress(done, total) => self.progress = (done, total),
-                WorkerMsg::UsernameScanDone(items, cancelled) => {
-                    let count = items.len();
-                    for f in items {
-                        upsert_finding(&mut self.vault, f);
+                WorkerMsg::SaveDone(seq, res) => {
+                    self.save_in_flight = false;
+                    if let Err(e) = res {
+                        let msg = format!("Background save error: {e}");
+                        self.push_log(&msg);
+                        self.set_toast(msg, true);
+                    } else if seq != self.save_seq && self.vault_dirty_since.is_none() {
+                        self.vault_dirty_since = Some(Instant::now());
                     }
+                }
+                WorkerMsg::ScanProgress(job_id, done, total) => {
+                    if job_id == self.current_job_id {
+                        self.progress = (done, total);
+                    }
+                }
+                WorkerMsg::JobPanicked(job_id) => {
+                    if job_id == self.current_job_id {
+                        let name = self.active_job.clone();
+                        self.finish_job();
+                        let msg = format!("Background job '{name}' terminated unexpectedly.");
+                        self.push_log(&msg);
+                        self.set_toast(msg, true);
+                    }
+                }
+                WorkerMsg::UsernameScanDone(job_id, items, cancelled) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    let count = upsert_findings_batch(&mut self.vault, items);
+                    record_scan_snapshot(&mut self.vault);
                     self.bump_vault();
-                    self.busy = false;
-                    self.active_job.clear();
-                    self.progress = (0, 0);
+                    self.finish_job();
                     let status_msg = if cancelled {
                         format!("Username scan cancelled; merged {count} partial hits.")
                     } else {
@@ -689,35 +1019,36 @@ impl GuardApp {
                     };
                     self.push_log(&status_msg);
                     self.set_toast(status_msg, false);
-                    self.persist();
+                    self.schedule_save();
                 }
-                WorkerMsg::EmailScanDone(items) => {
-                    let count = items.len();
-                    for f in items {
-                        upsert_finding(&mut self.vault, f);
+                WorkerMsg::EmailScanDone(job_id, items) => {
+                    if job_id != self.current_job_id {
+                        continue;
                     }
+                    let count = upsert_findings_batch(&mut self.vault, items);
+                    record_scan_snapshot(&mut self.vault);
                     self.bump_vault();
-                    self.busy = false;
-                    self.active_job.clear();
+                    self.finish_job();
                     let status_msg = format!("Email & breach scan complete: {count} items merged.");
                     self.push_log(&status_msg);
                     self.set_toast(status_msg, false);
-                    self.persist();
+                    self.schedule_save();
                 }
-                WorkerMsg::ImapScanDone(res) => {
-                    self.busy = false;
-                    self.active_job.clear();
+                WorkerMsg::ImapScanDone(job_id, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
                     match res {
                         Ok(items) => {
-                            let count = items.len();
-                            for f in items {
-                                upsert_finding(&mut self.vault, f);
-                            }
+                            let count = upsert_findings_batch(&mut self.vault, items);
+                            record_scan_snapshot(&mut self.vault);
                             self.bump_vault();
-                            let msg = format!("IMAP read-only scan discovered {count} signup domains.");
+                            let msg =
+                                format!("IMAP read-only scan discovered {count} signup domains.");
                             self.push_log(&msg);
                             self.set_toast(msg, false);
-                            self.persist();
+                            self.schedule_save();
                         }
                         Err(e) => {
                             let msg = format!("IMAP scan error: {e}");
@@ -726,17 +1057,121 @@ impl GuardApp {
                         }
                     }
                 }
-                WorkerMsg::BrokerSent(bid, res) => {
+                WorkerMsg::CsvImportDone(job_id, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
+                    match res {
+                        Ok(items) => {
+                            let n = upsert_findings_batch(&mut self.vault, items);
+                            record_scan_snapshot(&mut self.vault);
+                            self.bump_vault();
+                            let msg = format!(
+                                "Imported {n} saved sites from browser CSV (passwords stripped)."
+                            );
+                            self.push_log(&msg);
+                            self.set_toast(msg, false);
+                            self.schedule_save();
+                        }
+                        Err(e) => {
+                            let msg = format!("Browser CSV error: {e}");
+                            self.push_log(&msg);
+                            self.set_toast(msg, true);
+                        }
+                    }
+                }
+                WorkerMsg::ArchiveInspectDone(job_id, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
+                    match res {
+                        Ok(summary) => {
+                            let msg = format!(
+                                "Connected archive '{}' ({} records).",
+                                summary.source_name, summary.total_items
+                            );
+                            self.push_log(&msg);
+                            self.set_toast(msg, false);
+                            self.vault.archives.push(summary);
+                            self.selected_archive_idx =
+                                self.vault.archives.len().saturating_sub(1);
+                            self.bump_vault();
+                            self.schedule_save();
+                        }
+                        Err(e) => {
+                            let msg = format!("Archive read error: {e}");
+                            self.push_log(&msg);
+                            self.set_toast(msg, true);
+                        }
+                    }
+                }
+                WorkerMsg::VerifyDone(job_id, results, cancelled) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
+                    let mut gone = 0usize;
+                    let mut present = 0usize;
+                    let mut errors = 0usize;
+                    let mut idx_map: HashMap<String, usize> = self
+                        .vault
+                        .findings
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| (f.id.clone(), i))
+                        .collect();
+                    for (fid, outcome) in results {
+                        match outcome {
+                            VerificationStatus::VerifiedGone => gone += 1,
+                            VerificationStatus::StillPresent => present += 1,
+                            VerificationStatus::ProbeError => errors += 1,
+                        }
+                        if let Some(&idx) = idx_map.get(&fid) {
+                            apply_verification_result(&mut self.vault.findings[idx], outcome);
+                        }
+                        idx_map.remove(&fid);
+                    }
+                    self.bump_vault();
+                    let msg = if cancelled {
+                        format!(
+                            "Verification cancelled: {gone} gone, {present} still present, {errors} probe errors."
+                        )
+                    } else {
+                        format!(
+                            "Verification complete: {gone} gone, {present} still present, {errors} probe errors."
+                        )
+                    };
+                    self.push_log(&msg);
+                    self.set_toast(msg, false);
+                    self.schedule_save();
+                }
+                WorkerMsg::BrokerSent(job_id, bid, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
                     let now = Utc::now().format("%Y-%m-%d %H:%M").to_string();
                     match res {
                         Ok(()) => {
+                            let existing_notes = self
+                                .vault
+                                .broker_records
+                                .get(&bid)
+                                .map(|r| r.notes.clone())
+                                .unwrap_or_default();
+                            let notes = if existing_notes.trim().is_empty() {
+                                "Erasure email dispatched".to_string()
+                            } else {
+                                existing_notes
+                            };
                             self.vault.broker_records.insert(
                                 bid.clone(),
                                 BrokerRecord {
                                     broker_id: bid.clone(),
                                     status: BrokerStatus::Emailed,
                                     updated_at: now,
-                                    notes: "Erasure email dispatched".to_string(),
+                                    notes,
                                 },
                             );
                             self.bump_vault();
@@ -750,13 +1185,69 @@ impl GuardApp {
                             self.set_toast(msg, true);
                         }
                     }
-                    self.busy = false;
-                    self.active_job.clear();
-                    self.persist();
+                    self.finish_job();
+                    self.schedule_save();
                 }
-                WorkerMsg::AiDone(res) => {
-                    self.busy = false;
-                    self.active_job.clear();
+                WorkerMsg::BatchBrokerProgress(job_id, done, total, bid, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.progress = (done, total);
+                    let now = Utc::now().format("%Y-%m-%d %H:%M").to_string();
+                    match res {
+                        Ok(()) => {
+                            let existing_notes = self
+                                .vault
+                                .broker_records
+                                .get(&bid)
+                                .map(|r| r.notes.clone())
+                                .unwrap_or_default();
+                            let notes = if existing_notes.trim().is_empty() {
+                                "Erasure email dispatched (batch)".to_string()
+                            } else {
+                                existing_notes
+                            };
+                            self.vault.broker_records.insert(
+                                bid.clone(),
+                                BrokerRecord {
+                                    broker_id: bid.clone(),
+                                    status: BrokerStatus::Emailed,
+                                    updated_at: now,
+                                    notes,
+                                },
+                            );
+                            self.selected_broker_ids.remove(&bid);
+                            self.bump_vault();
+                            self.push_log(format!("Batch [{done}/{total}] emailed {bid}"));
+                        }
+                        Err(e) => {
+                            self.push_log(format!("Batch [{done}/{total}] failed {bid}: {e}"));
+                        }
+                    }
+                }
+                WorkerMsg::BatchBrokerDone(job_id, sent, failed, cancelled, tripped) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
+                    let msg = if tripped {
+                        format!(
+                            "Batch SMTP halted by circuit-breaker after {BATCH_SMTP_CIRCUIT_BREAKER} consecutive failures ({sent} sent, {failed} failed)."
+                        )
+                    } else if cancelled {
+                        format!("Batch SMTP cancelled ({sent} sent, {failed} failed).")
+                    } else {
+                        format!("Batch SMTP complete: {sent} sent, {failed} failed.")
+                    };
+                    self.push_log(&msg);
+                    self.set_toast(msg, tripped || failed > 0);
+                    self.schedule_save();
+                }
+                WorkerMsg::AiDone(job_id, res) => {
+                    if job_id != self.current_job_id {
+                        continue;
+                    }
+                    self.finish_job();
                     match res {
                         Ok(text) => {
                             self.vault.ai_narrative = text;
@@ -764,10 +1255,11 @@ impl GuardApp {
                             self.bump_narrative();
                             self.push_log("AI privacy report updated.");
                             self.set_toast("AI privacy report updated.", false);
-                            self.persist();
+                            self.schedule_save();
                         }
                         Err(e) => {
-                            let msg = format!("AI error: {e}");
+                            let clean = sanitize_error_snippet(&e, 300);
+                            let msg = format!("AI error: {clean}");
                             self.push_log(&msg);
                             self.set_toast(msg, true);
                         }
@@ -786,11 +1278,8 @@ impl GuardApp {
             self.tab = Tab::IdentityScan;
             return;
         }
-        self.busy = true;
-        self.active_job = format!("Username Scan ({})", self.scan_opts.preset.label());
-        self.progress = (0, 0);
-        self.cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel_flag.clone();
+        let (job_id, cancel) =
+            self.begin_job(format!("Username Scan ({})", self.scan_opts.preset.label()));
         let catalog = self.catalog.clone();
         let usernames = self.vault.identity.usernames.clone();
         let opts = self.scan_opts.clone();
@@ -798,26 +1287,30 @@ impl GuardApp {
         let ctx_c = ctx.clone();
         self.push_log(format!("Starting {} scan...", opts.preset.label()));
 
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
             let mut last_tick = 0usize;
-            let hits = run_username_scan(catalog, usernames, opts, cancel.clone(), |done, total, found| {
-                if let Some(f) = found {
-                    let _ = tx.send(WorkerMsg::Log(format!(
-                        "Found [{}] {} -> {}",
-                        f.platform, f.identifier, f.url
-                    )));
-                }
-                if done.saturating_sub(last_tick) >= 15 || done == total {
-                    last_tick = done;
-                    let _ = tx.send(WorkerMsg::ScanProgress(done, total));
-                    ctx_c.request_repaint();
-                }
-            })
-            .await;
+            let hits =
+                run_username_scan(catalog, usernames, opts, cancel.clone(), |done, total, found| {
+                    if let Some(f) = found {
+                        let _ = tx.send(WorkerMsg::Log(format!(
+                            "Found [{}] {} -> {}",
+                            f.platform, f.identifier, f.url
+                        )));
+                    }
+                    if done.saturating_sub(last_tick) >= 15 || done == total {
+                        last_tick = done;
+                        let _ = tx.send(WorkerMsg::ScanProgress(job_id, done, total));
+                        ctx_c.request_repaint();
+                    }
+                })
+                .await;
             let was_cancelled = cancel.load(Ordering::Relaxed);
-            let _ = tx.send(WorkerMsg::UsernameScanDone(hits, was_cancelled));
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::UsernameScanDone(job_id, hits, was_cancelled));
             ctx_c.request_repaint();
         });
+        self.active_job_handle = Some(handle);
     }
 
     fn launch_email_breach_scan(&mut self, ctx: &egui::Context) {
@@ -825,23 +1318,165 @@ impl GuardApp {
             return;
         }
         if self.vault.identity.emails.is_empty() {
-            self.set_toast("Add at least one email address in Identity & Scan first.", true);
+            self.set_toast(
+                "Add at least one email address in Identity & Scan first.",
+                true,
+            );
             self.tab = Tab::IdentityScan;
             return;
         }
-        self.busy = true;
-        self.active_job = "Email & Breach Audit".to_string();
+        let (job_id, _cancel) = self.begin_job("Email & Breach Audit");
         let catalog = self.catalog.clone();
         let emails = self.vault.identity.emails.clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
         self.push_log("Running email probes & public breach checks...");
 
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
             let hits = run_email_and_breach_scan(&catalog, &emails).await;
-            let _ = tx.send(WorkerMsg::EmailScanDone(hits));
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::EmailScanDone(job_id, hits));
             ctx_c.request_repaint();
         });
+        self.active_job_handle = Some(handle);
+    }
+
+    fn launch_verification(&mut self, ctx: &egui::Context, findings: Vec<Finding>) {
+        if self.busy || findings.is_empty() {
+            return;
+        }
+        let total = findings.len();
+        let (job_id, cancel) = self.begin_job(format!("Verifying {total} Finding(s)"));
+        self.progress = (0, total);
+        let catalog = self.catalog.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.push_log(format!("Re-verifying {total} finding(s) for deletion..."));
+
+        let handle = self.rt.spawn(async move {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
+            let results =
+                verify_findings_batch(catalog, findings, cancel.clone(), |done, tot| {
+                    let _ = tx.send(WorkerMsg::ScanProgress(job_id, done, tot));
+                    ctx_c.request_repaint();
+                })
+                .await;
+            let was_cancelled = cancel.load(Ordering::Relaxed);
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::VerifyDone(job_id, results, was_cancelled));
+            ctx_c.request_repaint();
+        });
+        self.active_job_handle = Some(handle);
+    }
+
+    fn launch_single_broker_smtp(&mut self, ctx: &egui::Context, broker_idx: usize) {
+        if self.busy {
+            return;
+        }
+        let broker = self.catalog.brokers()[broker_idx].clone();
+        let (job_id, _cancel) = self.begin_job(format!("Emailing {}", broker.name));
+        let smtp = self.vault.smtp.clone();
+        let id = self.vault.identity.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.push_log(format!("Sending erasure email to {}...", broker.name));
+
+        let handle = self.rt.spawn(async move {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
+            let res = send_erasure_email(&smtp, &broker, &id)
+                .await
+                .map_err(|e| e.to_string());
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::BrokerSent(job_id, broker.id, res));
+            ctx_c.request_repaint();
+        });
+        self.active_job_handle = Some(handle);
+    }
+
+    fn launch_batch_broker_smtp(
+        &mut self,
+        ctx: &egui::Context,
+        indices: Vec<usize>,
+        delay_secs: u64,
+    ) {
+        if self.busy || indices.is_empty() {
+            return;
+        }
+        let all_brokers = self.catalog.brokers();
+        let brokers: Vec<_> = indices
+            .into_iter()
+            .filter_map(|i| all_brokers.get(i).cloned())
+            .filter(|b| !b.email.trim().is_empty())
+            .collect();
+        let total = brokers.len();
+        if total == 0 {
+            self.set_toast("No email-capable brokers selected.", true);
+            return;
+        }
+        let (job_id, cancel) = self.begin_job(format!("Batch SMTP ({total} brokers)"));
+        self.progress = (0, total);
+        let smtp = self.vault.smtp.clone();
+        let id = self.vault.identity.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.push_log(format!(
+            "Starting rate-limited batch SMTP for {total} brokers ({delay_secs}s delay)..."
+        ));
+
+        let handle = self.rt.spawn(async move {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
+            let mut sent = 0usize;
+            let mut failed = 0usize;
+            let mut consecutive_failures = 0usize;
+            let mut tripped = false;
+
+            for (i, broker) in brokers.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let res = send_erasure_email(&smtp, broker, &id)
+                    .await
+                    .map_err(|e| e.to_string());
+                match &res {
+                    Ok(()) => {
+                        sent += 1;
+                        consecutive_failures = 0;
+                    }
+                    Err(_) => {
+                        failed += 1;
+                        consecutive_failures += 1;
+                    }
+                }
+                let _ = tx.send(WorkerMsg::BatchBrokerProgress(
+                    job_id,
+                    i + 1,
+                    total,
+                    broker.id.clone(),
+                    res,
+                ));
+                ctx_c.request_repaint();
+
+                if consecutive_failures >= BATCH_SMTP_CIRCUIT_BREAKER {
+                    tripped = true;
+                    break;
+                }
+                if i + 1 < total && !cancel.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_secs(delay_secs.max(1))).await;
+                }
+            }
+            let was_cancelled = cancel.load(Ordering::Relaxed);
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::BatchBrokerDone(
+                job_id,
+                sent,
+                failed,
+                was_cancelled,
+                tripped,
+            ));
+            ctx_c.request_repaint();
+        });
+        self.active_job_handle = Some(handle);
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -887,8 +1522,18 @@ impl GuardApp {
             (Tab::Dashboard, "Dashboard", "1", None),
             (Tab::IdentityScan, "Identity & Scan", "2", None),
             (Tab::FootprintVault, "Footprint Vault", "3", Some(open_total)),
-            (Tab::DataExplorer, "Inbox & Archives", "4", Some(self.vault.archives.len())),
-            (Tab::DataBrokers, "Data Brokers", "5", Some(self.vault.broker_records.len())),
+            (
+                Tab::DataExplorer,
+                "Inbox & Archives",
+                "4",
+                Some(self.vault.archives.len()),
+            ),
+            (
+                Tab::DataBrokers,
+                "Data Brokers",
+                "5",
+                Some(self.vault.broker_records.len()),
+            ),
             (Tab::DorksRemoval, "Dorks & Removal", "6", None),
             (Tab::AiReport, "AI Report & Export", "7", None),
         ];
@@ -915,7 +1560,12 @@ impl GuardApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(label).color(text_col).size(13.5).strong());
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(text_col)
+                                .size(13.5)
+                                .strong(),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(n) = badge {
                                 if n > 0 {
@@ -947,8 +1597,12 @@ impl GuardApp {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Save Vault").clicked() {
-                    self.persist();
+                let save_label = if self.vault_dirty_since.is_some() || self.save_in_flight {
+                    "Save Vault*"
+                } else {
+                    "Save Vault"
+                };
+                if ui.button(save_label).clicked() && self.persist_now().is_ok() {
                     self.push_log("Vault saved locally.");
                     self.set_toast("Vault saved locally.", false);
                 }
@@ -960,6 +1614,8 @@ impl GuardApp {
             });
 
             ui.add_space(4.0);
+            let (s_cnt, g_cnt, b_cnt, a_cnt) = self.catalog.loaded_counts();
+            let fmt_cnt = |c: Option<usize>| c.map(|n| n.to_string()).unwrap_or_else(|| "...".into());
             subcard_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
@@ -971,10 +1627,10 @@ impl GuardApp {
                 ui.label(
                     egui::RichText::new(format!(
                         "{} sites  •  {} guides\n{} brokers  •  {} regulators",
-                        self.catalog.sites.len(),
-                        self.catalog.guides.len(),
-                        self.catalog.brokers.len(),
-                        self.catalog.authorities.len()
+                        fmt_cnt(s_cnt),
+                        fmt_cnt(g_cnt),
+                        fmt_cnt(b_cnt),
+                        fmt_cnt(a_cnt)
                     ))
                     .size(11.0)
                     .color(p.text_muted),
@@ -983,6 +1639,7 @@ impl GuardApp {
 
             if self.busy {
                 ui.add_space(6.0);
+                let mut cancel_clicked = false;
                 subcard_frame(&p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -995,20 +1652,61 @@ impl GuardApp {
                         );
                     });
                     if self.progress.1 > 0 {
-                        let pct = (self.progress.0 as f32 / self.progress.1 as f32).clamp(0.0, 1.0);
+                        let pct =
+                            (self.progress.0 as f32 / self.progress.1 as f32).clamp(0.0, 1.0);
                         ui.add(
                             egui::ProgressBar::new(pct)
                                 .fill(p.accent)
                                 .text(format!("{}/{}", self.progress.0, self.progress.1)),
                         );
-                        if ui.add(danger_button("Cancel Scan", &p)).clicked() {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
-                            self.push_log("Cancellation requested...");
-                        }
+                    }
+                    ui.add_space(4.0);
+                    if ui.add(danger_button("Cancel Job", &p)).clicked() {
+                        cancel_clicked = true;
                     }
                 });
+                if cancel_clicked {
+                    self.cancel_active_job();
+                }
             }
         });
+    }
+
+    fn draw_corrupt_recovery_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((backup_path, err)) = self.corrupt_recovery.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let bg = egui::Color32::from_rgba_unmultiplied(p.warning.r(), p.warning.g(), p.warning.b(), 28);
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.5, p.warning))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, "VAULT RECOVERED", p.warning);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Previous vault.json could not be parsed ({err}). Your original file was safely quarantined at: {}",
+                            backup_path.display()
+                        ))
+                        .color(p.text_primary)
+                        .strong(),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Copy Backup Path").clicked() {
+                        ui.ctx().copy_text(backup_path.display().to_string());
+                        self.set_toast("Copied corrupt backup path to clipboard.", false);
+                    }
+                    if ui.small_button("Dismiss Notice").clicked() {
+                        self.corrupt_recovery = None;
+                    }
+                });
+            });
+        ui.add_space(8.0);
     }
 
     fn draw_toast(&mut self, ui: &mut egui::Ui) {
@@ -1032,6 +1730,266 @@ impl GuardApp {
                     });
                 });
             ui.add_space(8.0);
+        }
+    }
+
+    fn draw_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_confirm.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let (title, body, confirm_label, is_danger) = match &pending {
+            PendingConfirm::SendSmtp(idx) => {
+                let b = &self.catalog.brokers()[*idx];
+                let sender = resolve_sender_email(&self.vault.smtp, &self.vault.identity);
+                (
+                    "Confirm SMTP Erasure Email",
+                    format!(
+                        "Send a real GDPR/CCPA erasure email via SMTP?\n\nTo: {} <{}>\nFrom: {}\nServer: {}:{}",
+                        b.name, b.email, sender, self.vault.smtp.host, self.vault.smtp.port
+                    ),
+                    "Send Email",
+                    false,
+                )
+            }
+            PendingConfirm::BatchSmtp {
+                indices,
+                delay_secs,
+            } => {
+                let sender = resolve_sender_email(&self.vault.smtp, &self.vault.identity);
+                (
+                    "Confirm Batch SMTP Queue",
+                    format!(
+                        "Dispatch {} erasure emails sequentially via SMTP?\n\nFrom: {}\nServer: {}:{}\nRate limit: {}s between sends (auto-stops after {} consecutive failures).",
+                        indices.len(),
+                        sender,
+                        self.vault.smtp.host,
+                        self.vault.smtp.port,
+                        delay_secs,
+                        BATCH_SMTP_CIRCUIT_BREAKER
+                    ),
+                    "Start Batch Send",
+                    false,
+                )
+            }
+            PendingConfirm::BulkMarkDelete(indices) => (
+                "Confirm Bulk Mark Delete",
+                format!(
+                    "Mark {} currently visible finding(s) with decision 'Delete'?",
+                    indices.len()
+                ),
+                "Mark Delete",
+                true,
+            ),
+            PendingConfirm::BulkMarkNotMine(indices) => (
+                "Confirm Bulk Mark Not Mine",
+                format!(
+                    "Mark {} currently visible finding(s) as 'Not Mine' and status 'Ignored'?",
+                    indices.len()
+                ),
+                "Mark Not Mine",
+                true,
+            ),
+            PendingConfirm::RemoveArchive(idx) => {
+                let name = self
+                    .vault
+                    .archives
+                    .get(*idx)
+                    .map(|a| a.source_name.as_str())
+                    .unwrap_or("archive");
+                (
+                    "Confirm Remove Archive",
+                    format!("Remove connected archive '{name}' from your local vault?"),
+                    "Remove Archive",
+                    true,
+                )
+            }
+            PendingConfirm::DeleteFinding { platform, .. } => (
+                "Confirm Delete Finding",
+                format!("Permanently remove finding '{platform}' from your local vault?"),
+                "Delete Finding",
+                true,
+            ),
+        };
+
+        let mut confirmed = false;
+        let mut cancelled = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label(body);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let btn = if is_danger {
+                        danger_button(confirm_label, &p)
+                    } else {
+                        accent_button(confirm_label, &p)
+                    };
+                    if ui.add(btn).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if cancelled {
+            self.pending_confirm = None;
+        } else if confirmed {
+            self.pending_confirm = None;
+            match pending {
+                PendingConfirm::SendSmtp(idx) => {
+                    self.launch_single_broker_smtp(ctx, idx);
+                }
+                PendingConfirm::BatchSmtp {
+                    indices,
+                    delay_secs,
+                } => {
+                    self.launch_batch_broker_smtp(ctx, indices, delay_secs);
+                }
+                PendingConfirm::BulkMarkDelete(indices) => {
+                    let mut updated = 0usize;
+                    for idx in indices {
+                        if let Some(f) = self.vault.findings.get_mut(idx) {
+                            f.decision = Decision::Delete;
+                            updated += 1;
+                        }
+                    }
+                    self.bump_vault();
+                    self.schedule_save();
+                    self.set_toast(format!("Marked {updated} finding(s) for deletion."), false);
+                }
+                PendingConfirm::BulkMarkNotMine(indices) => {
+                    let mut updated = 0usize;
+                    for idx in indices {
+                        if let Some(f) = self.vault.findings.get_mut(idx) {
+                            f.decision = Decision::NotMine;
+                            f.status = ItemStatus::Ignored;
+                            updated += 1;
+                        }
+                    }
+                    self.bump_vault();
+                    self.schedule_save();
+                    self.set_toast(format!("Marked {updated} finding(s) as Not Mine."), false);
+                }
+                PendingConfirm::RemoveArchive(idx) => {
+                    if idx < self.vault.archives.len() {
+                        self.vault.archives.remove(idx);
+                        self.selected_archive_idx = self
+                            .selected_archive_idx
+                            .min(self.vault.archives.len().saturating_sub(1));
+                        self.bump_vault();
+                        self.schedule_save();
+                        self.set_toast("Removed archive from vault.", false);
+                    }
+                }
+                PendingConfirm::DeleteFinding { id, platform } => {
+                    if delete_finding_by_id(&mut self.vault, &id) {
+                        self.bump_vault();
+                        self.schedule_save();
+                        self.set_toast(format!("Deleted finding '{platform}'."), false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_add_finding_modal(&mut self, ctx: &egui::Context) {
+        if !self.add_finding.open {
+            return;
+        }
+        let p = self.palette;
+        let mut submit = false;
+        let mut close = false;
+        egui::Window::new("Add Manual Finding")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                egui::Grid::new("add_finding_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Type:");
+                        egui::ComboBox::from_id_salt("add_finding_kind")
+                            .selected_text(self.add_finding.kind.label())
+                            .show_ui(ui, |ui| {
+                                for k in FindingKind::all() {
+                                    ui.selectable_value(
+                                        &mut self.add_finding.kind,
+                                        k.clone(),
+                                        k.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Identifier:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_finding.identifier)
+                                .hint_text("username or email"),
+                        );
+                        ui.end_row();
+                        ui.label("Platform:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_finding.platform)
+                                .hint_text("e.g. Reddit, ExampleSite"),
+                        );
+                        ui.end_row();
+                        ui.label("URL (optional):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_finding.url)
+                                .hint_text("https://..."),
+                        );
+                        ui.end_row();
+                        ui.label("Notes:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_finding.metadata)
+                                .hint_text("Context or notes"),
+                        );
+                        ui.end_row();
+                    });
+                ui.checkbox(&mut self.add_finding.is_nsfw, "Adult / NSFW site");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button("Add to Vault", &p)).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.add_finding.open = false;
+        } else if submit {
+            match add_manual_finding(
+                &mut self.vault,
+                &self.catalog,
+                self.add_finding.kind.clone(),
+                &self.add_finding.identifier,
+                &self.add_finding.platform,
+                &self.add_finding.url,
+                &self.add_finding.metadata,
+                self.add_finding.is_nsfw,
+            ) {
+                Ok(f) => {
+                    let msg = format!("Added manual finding: {} ({})", f.platform, f.identifier);
+                    self.push_log(&msg);
+                    self.set_toast(msg, false);
+                    self.add_finding = AddFindingDraft::default();
+                    self.bump_vault();
+                    self.schedule_save();
+                }
+                Err(e) => {
+                    self.set_toast(format!("Cannot add finding: {e}"), true);
+                }
+            }
         }
     }
 
@@ -1084,7 +2042,7 @@ impl GuardApp {
                         self.vault.ai_narrative = generate_offline_ai_summary(&self.vault);
                         self.cache.narrative_dirty_since = None;
                         self.bump_narrative();
-                        self.persist();
+                        self.schedule_save();
                         self.tab = Tab::AiReport;
                     }
                     if ui
@@ -1153,6 +2111,80 @@ impl GuardApp {
                 p.accent,
             );
         });
+
+        if !self.vault.scan_history.is_empty() {
+            ui.add_space(10.0);
+            card_frame(&p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Exposure Timeline")
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} snapshot(s)",
+                            self.vault.scan_history.len()
+                        ))
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                    if !self.cache.delta_new_ids.is_empty() {
+                        pill(
+                            ui,
+                            &format!("+{} New", self.cache.delta_new_ids.len()),
+                            p.info,
+                        );
+                    }
+                    if self.cache.delta_resolved_count > 0 {
+                        pill(
+                            ui,
+                            &format!("-{} Resolved", self.cache.delta_resolved_count),
+                            p.success,
+                        );
+                    }
+                    if !self.cache.delta_reappeared_ids.is_empty() {
+                        pill(
+                            ui,
+                            &format!("!{} Reappeared", self.cache.delta_reappeared_ids.len()),
+                            p.danger,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                let desired = egui::vec2(ui.available_width().max(120.0), 56.0);
+                let (rect, _resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 4.0, p.bg_canvas);
+
+                let hist = &self.vault.scan_history;
+                let n = hist.len();
+                let mut pts = Vec::with_capacity(n);
+                let pad_x = 8.0;
+                let pad_y = 8.0;
+                let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+                let inner_h = (rect.height() - pad_y * 2.0).max(1.0);
+                for (i, snap) in hist.iter().enumerate() {
+                    let x = if n == 1 {
+                        rect.left() + pad_x + inner_w * 0.5
+                    } else {
+                        rect.left() + pad_x + (i as f32 / (n - 1) as f32) * inner_w
+                    };
+                    let y_norm = (snap.overall_score.min(100) as f32) / 100.0;
+                    let y = rect.bottom() - pad_y - y_norm * inner_h;
+                    pts.push(egui::pos2(x, y));
+                }
+                if pts.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        pts.clone(),
+                        egui::Stroke::new(2.0, p.accent),
+                    ));
+                }
+                for pt in &pts {
+                    painter.circle_filled(*pt, 3.0, score_color);
+                }
+            });
+        }
 
         ui.add_space(10.0);
 
@@ -1320,7 +2352,7 @@ impl GuardApp {
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.vault.identity.country)
-                                        .hint_text("United States, Germany, India..."),
+                                        .hint_text("United States, Germany, UK, India..."),
                                 )
                                 .changed()
                             {
@@ -1333,7 +2365,7 @@ impl GuardApp {
                                     egui::TextEdit::singleline(
                                         &mut self.vault.identity.state_region,
                                     )
-                                    .hint_text("California, Bavaria..."),
+                                    .hint_text("California, Colorado, Bavaria..."),
                                 )
                                 .changed()
                             {
@@ -1344,9 +2376,13 @@ impl GuardApp {
 
                     if id_changed {
                         self.bump_identity();
+                        self.schedule_save();
                     }
 
-                    if let Some(auth) = self.catalog.find_authority(&self.vault.identity.country) {
+                    if let Some(auth) = self.catalog.find_authority_for_location(
+                        &self.vault.identity.country,
+                        &self.vault.identity.state_region,
+                    ) {
                         ui.add_space(6.0);
                         subcard_frame(&p).show(ui, |ui| {
                             ui.label(
@@ -1444,18 +2480,18 @@ impl GuardApp {
                             .add_enabled(!self.busy, accent_button("Run Username Scan", &p))
                             .clicked()
                         {
-                            self.persist();
+                            self.schedule_save();
                             self.launch_username_scan(ui.ctx());
                         }
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("Run Email & Breach Scan"))
                             .clicked()
                         {
-                            self.persist();
+                            self.schedule_save();
                             self.launch_email_breach_scan(ui.ctx());
                         }
                         if self.busy && ui.add(danger_button("Cancel", &p)).clicked() {
-                            self.cancel_flag.store(true, Ordering::Relaxed);
+                            self.cancel_active_job();
                         }
                     });
                 });
@@ -1472,7 +2508,12 @@ impl GuardApp {
         draft: &mut String,
     ) -> bool {
         let mut modified = false;
-        ui.label(egui::RichText::new(label).size(12.5).color(p.text_muted).strong());
+        ui.label(
+            egui::RichText::new(label)
+                .size(12.5)
+                .color(p.text_muted)
+                .strong(),
+        );
         ui.horizontal_wrapped(|ui| {
             let mut remove_idx = None;
             for (i, item) in items.iter().enumerate() {
@@ -1510,7 +2551,7 @@ impl GuardApp {
             ui,
             &p,
             "Footprint Vault & Deletion Triage",
-            "Filter, triage, and track every discovered account, email registration, breach, and archive login.",
+            "Filter, triage, verify deletions, and track every discovered account, email registration, breach, and archive login.",
         );
 
         card_frame(&p).show(ui, |ui| {
@@ -1518,7 +2559,7 @@ impl GuardApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.vault_search)
                         .hint_text("Search platform, domain, handle, metadata...")
-                        .desired_width(250.0),
+                        .desired_width(240.0),
                 );
 
                 egui::ComboBox::from_id_salt("conf_filter")
@@ -1559,7 +2600,11 @@ impl GuardApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.filter_decision, None, "All Decisions");
                         for d in Decision::all() {
-                            ui.selectable_value(&mut self.filter_decision, Some(d.clone()), d.label());
+                            ui.selectable_value(
+                                &mut self.filter_decision,
+                                Some(d.clone()),
+                                d.label(),
+                            );
                         }
                     });
 
@@ -1573,7 +2618,11 @@ impl GuardApp {
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.filter_status, None, "All Status");
                         for s in ItemStatus::all() {
-                            ui.selectable_value(&mut self.filter_status, Some(s.clone()), s.label());
+                            ui.selectable_value(
+                                &mut self.filter_status,
+                                Some(s.clone()),
+                                s.label(),
+                            );
                         }
                     });
 
@@ -1595,6 +2644,9 @@ impl GuardApp {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.hide_false_positives, "Hide False Positives");
                 ui.checkbox(&mut self.only_open_items, "Open Items Only");
+                ui.checkbox(&mut self.only_nsfw, "NSFW Only");
+                ui.checkbox(&mut self.only_has_guide, "Has Deletion Guide");
+                ui.checkbox(&mut self.only_delta, "Delta Only");
                 if ui.small_button("Reset Filters").clicked() {
                     self.vault_search.clear();
                     self.filter_conf = None;
@@ -1602,12 +2654,15 @@ impl GuardApp {
                     self.filter_decision = None;
                     self.filter_status = None;
                     self.only_open_items = false;
+                    self.only_nsfw = false;
+                    self.only_has_guide = false;
+                    self.only_delta = false;
                 }
             });
         });
 
         self.cache.ensure_vault_filtered(
-            &self.vault.findings,
+            &self.vault,
             self.vault_version,
             &self.vault_search,
             &self.filter_conf,
@@ -1617,12 +2672,15 @@ impl GuardApp {
             self.vault_sort,
             self.hide_false_positives,
             self.only_open_items,
+            self.only_nsfw,
+            self.only_has_guide,
+            self.only_delta,
         );
         let visible_count = self.cache.vault_filtered.len();
 
         ui.add_space(6.0);
-        let mut bulk_changed = false;
         let mut export_csv_requested = false;
+        let mut verify_marked_requested = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
@@ -1634,24 +2692,63 @@ impl GuardApp {
                 .strong(),
             );
             ui.separator();
-            ui.label(egui::RichText::new("Bulk:").size(11.5).color(p.text_muted));
-            if ui.small_button("Mark Visible Delete").clicked() {
-                for &idx in &self.cache.vault_filtered {
-                    self.vault.findings[idx].decision = Decision::Delete;
-                }
-                bulk_changed = true;
+            if ui.add(accent_button("+ Add Finding", &p)).clicked() {
+                self.add_finding.open = true;
             }
-            if ui.small_button("Mark Visible Not Mine").clicked() {
-                for &idx in &self.cache.vault_filtered {
-                    self.vault.findings[idx].decision = Decision::NotMine;
-                    self.vault.findings[idx].status = ItemStatus::Ignored;
-                }
-                bulk_changed = true;
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Re-verify Marked"))
+                .clicked()
+            {
+                verify_marked_requested = true;
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Bulk:").size(11.5).color(p.text_muted));
+            if ui
+                .add_enabled(visible_count > 0, egui::Button::new("Mark Visible Delete"))
+                .clicked()
+            {
+                self.pending_confirm = Some(PendingConfirm::BulkMarkDelete(
+                    self.cache.vault_filtered.clone(),
+                ));
+            }
+            if ui
+                .add_enabled(
+                    visible_count > 0,
+                    egui::Button::new("Mark Visible Not Mine"),
+                )
+                .clicked()
+            {
+                self.pending_confirm = Some(PendingConfirm::BulkMarkNotMine(
+                    self.cache.vault_filtered.clone(),
+                ));
             }
             if ui.small_button("Export Filtered CSV").clicked() {
                 export_csv_requested = true;
             }
         });
+
+        if verify_marked_requested {
+            let targets: Vec<Finding> = self
+                .vault
+                .findings
+                .iter()
+                .filter(|f| {
+                    f.decision == Decision::Delete
+                        && f.status != ItemStatus::Deleted
+                        && !f.url.trim().is_empty()
+                })
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                self.set_toast(
+                    "No open findings marked 'Delete' with a URL to verify.",
+                    true,
+                );
+            } else {
+                self.launch_verification(ui.ctx(), targets);
+            }
+        }
+
         if export_csv_requested
             && let Some(path) = rfd::FileDialog::new()
                 .set_file_name("fxckprivicy_guard_findings.csv")
@@ -1663,7 +2760,8 @@ impl GuardApp {
                 .iter()
                 .map(|&i| &self.vault.findings[i])
                 .collect();
-            if let Err(e) = std::fs::write(&path, render_csv_findings(&refs)) {
+            let csv = render_csv_findings(&refs);
+            if let Err(e) = write_private_atomic(&path, csv.as_bytes()) {
                 self.set_toast(format!("CSV export failed: {e}"), true);
             } else {
                 let msg = format!("Exported {} rows to {}", refs.len(), path.display());
@@ -1671,28 +2769,28 @@ impl GuardApp {
                 self.set_toast(msg, false);
             }
         }
-        if bulk_changed {
-            self.bump_vault();
-            self.persist();
-            self.set_toast("Bulk triage updated.", false);
-        }
 
         ui.add_space(6.0);
         let mut changed = false;
         let mut pending_open: Option<String> = None;
+        let mut verify_single: Option<Finding> = None;
+        let mut delete_single: Option<(String, String)> = None;
 
         if visible_count == 0 {
             card_frame(&p).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "No findings match the current filters. Run a scan or import a browser CSV to populate your vault.",
+                        "No findings match the current filters. Run a scan, add manually, or import a browser CSV to populate your vault.",
                     )
                     .color(p.text_muted),
                 );
             });
         } else {
             let indices = &self.cache.vault_filtered;
+            let delta_new = &self.cache.delta_new_ids;
+            let delta_reappeared = &self.cache.delta_reappeared_ids;
             let findings = &mut self.vault.findings;
+            let busy = self.busy;
             egui::ScrollArea::vertical()
                 .id_salt("vault_scroll")
                 .auto_shrink([false, false])
@@ -1700,6 +2798,8 @@ impl GuardApp {
                     for row_idx in row_range {
                         let idx = indices[row_idx];
                         let f = &mut findings[idx];
+                        let is_new = delta_new.contains(&f.id);
+                        let is_reappeared = delta_reappeared.contains(&f.id);
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width(), VAULT_ROW_HEIGHT - 4.0),
                             egui::Layout::top_down(egui::Align::LEFT),
@@ -1716,6 +2816,19 @@ impl GuardApp {
                                         pill(ui, f.kind.label(), p.info);
                                         if f.is_nsfw {
                                             pill(ui, "NSFW", p.danger);
+                                        }
+                                        if is_reappeared {
+                                            pill(ui, "Reappeared", p.danger);
+                                        } else if is_new {
+                                            pill(ui, "New", p.accent);
+                                        }
+                                        if let Some(vs) = &f.verification_status {
+                                            let vcol = match vs {
+                                                VerificationStatus::VerifiedGone => p.success,
+                                                VerificationStatus::StillPresent => p.danger,
+                                                VerificationStatus::ProbeError => p.warning,
+                                            };
+                                            pill(ui, vs.label(), vcol);
                                         }
 
                                         ui.label(
@@ -1737,6 +2850,10 @@ impl GuardApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                if ui.small_button("Delete").clicked() {
+                                                    delete_single =
+                                                        Some((f.id.clone(), f.platform.clone()));
+                                                }
                                                 egui::ComboBox::from_id_salt(format!(
                                                     "st_{}",
                                                     f.id
@@ -1794,6 +2911,13 @@ impl GuardApp {
                                         {
                                             ui.ctx().copy_text(f.url.clone());
                                         }
+                                        if !f.url.is_empty()
+                                            && ui
+                                                .add_enabled(!busy, egui::Button::new("Re-verify").small())
+                                                .clicked()
+                                        {
+                                            verify_single = Some(f.clone());
+                                        }
                                         if !f.deletion_url.is_empty()
                                             && ui
                                                 .small_button(format!(
@@ -1833,7 +2957,10 @@ impl GuardApp {
                                         } else if f.metadata.is_empty() {
                                             format!("Guide: {}", f.deletion_notes)
                                         } else {
-                                            format!("{}  •  Guide: {}", f.metadata, f.deletion_notes)
+                                            format!(
+                                                "{}  •  Guide: {}",
+                                                f.metadata, f.deletion_notes
+                                            )
                                         };
                                         ui.add(
                                             egui::Label::new(
@@ -1854,9 +2981,15 @@ impl GuardApp {
         if let Some(url) = pending_open {
             self.open_external_url(&url, false);
         }
+        if let Some(f) = verify_single {
+            self.launch_verification(ui.ctx(), vec![f]);
+        }
+        if let Some((id, platform)) = delete_single {
+            self.pending_confirm = Some(PendingConfirm::DeleteFinding { id, platform });
+        }
         if changed {
             self.bump_vault();
-            self.persist();
+            self.schedule_save();
         }
     }
 
@@ -1930,23 +3063,28 @@ impl GuardApp {
                     });
                 ui.add_space(6.0);
                 if ui
-                    .add_enabled(!self.busy, accent_button("Scan Inbox for Forgotten Accounts", &p))
+                    .add_enabled(
+                        !self.busy,
+                        accent_button("Scan Inbox for Forgotten Accounts", &p),
+                    )
                     .clicked()
                 {
-                    self.busy = true;
-                    self.active_job = "Read-Only IMAP Scan".to_string();
+                    let (job_id, _cancel) = self.begin_job("Read-Only IMAP Scan");
                     let catalog = self.catalog.clone();
                     let cfg = self.vault.imap.clone();
                     let tx = self.tx.clone();
                     let ctx_c = ui.ctx().clone();
                     self.push_log("Connecting read-only to IMAP inbox...");
-                    self.rt.spawn(async move {
+                    let handle = self.rt.spawn(async move {
+                        let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
                         let res = scan_imap_signups(&catalog, &cfg)
                             .await
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(WorkerMsg::ImapScanDone(res));
+                        guard.disarm();
+                        let _ = tx.send(WorkerMsg::ImapScanDone(job_id, res));
                         ctx_c.request_repaint();
                     });
+                    self.active_job_handle = Some(handle);
                 }
             });
 
@@ -1967,83 +3105,44 @@ impl GuardApp {
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(accent_button("Import Browser Passwords CSV", &p)).clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                    if ui
+                        .add_enabled(!self.busy, accent_button("Import Browser Passwords CSV", &p))
+                        .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
                             .add_filter("CSV", &["csv"])
                             .pick_file()
-                        {
-                            match import_browser_passwords_csv(&path, &self.catalog) {
-                                Ok(items) => {
-                                    let n = items.len();
-                                    for f in items {
-                                        upsert_finding(&mut self.vault, f);
-                                    }
-                                    self.bump_vault();
-                                    let msg = format!(
-                                        "Imported {n} saved sites from browser CSV (passwords stripped)."
-                                    );
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, false);
-                                    self.persist();
-                                }
-                                Err(e) => {
-                                    let msg = format!("Browser CSV error: {e}");
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, true);
-                                }
-                            }
-                        }
+                    {
+                        let (job_id, _cancel) = self.begin_job("Importing Passwords CSV");
+                        let catalog = self.catalog.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ui.ctx().clone();
+                        self.push_log(format!("Importing browser CSV: {}", path.display()));
+                        let handle = self.rt.spawn_blocking(move || {
+                            let mut guard =
+                                WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
+                            let res = import_browser_passwords_csv(&path, &catalog)
+                                .map_err(|e| e.to_string());
+                            guard.disarm();
+                            let _ = tx.send(WorkerMsg::CsvImportDone(job_id, res));
+                            ctx_c.request_repaint();
+                        });
+                        self.active_job_handle = Some(handle);
                     }
-                    if ui.button("Connect Export Folder").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            match inspect_data_archive(&dir) {
-                                Ok(summary) => {
-                                    let msg = format!(
-                                        "Connected archive '{}' ({} records).",
-                                        summary.source_name, summary.total_items
-                                    );
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, false);
-                                    self.vault.archives.push(summary);
-                                    self.selected_archive_idx =
-                                        self.vault.archives.len().saturating_sub(1);
-                                    self.bump_vault();
-                                    self.persist();
-                                }
-                                Err(e) => {
-                                    let msg = format!("Archive read error: {e}");
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, true);
-                                }
-                            }
-                        }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Connect Export Folder"))
+                        .clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.launch_archive_inspect(ui.ctx(), dir);
                     }
-                    if ui.button("Connect Single JSON / CSV").clicked() {
-                        if let Some(file) = rfd::FileDialog::new()
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Connect Single JSON / CSV"))
+                        .clicked()
+                        && let Some(file) = rfd::FileDialog::new()
                             .add_filter("Data", &["json", "csv"])
                             .pick_file()
-                        {
-                            match inspect_data_archive(&file) {
-                                Ok(summary) => {
-                                    let msg = format!(
-                                        "Connected '{}' ({} records).",
-                                        summary.source_name, summary.total_items
-                                    );
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, false);
-                                    self.vault.archives.push(summary);
-                                    self.selected_archive_idx =
-                                        self.vault.archives.len().saturating_sub(1);
-                                    self.bump_vault();
-                                    self.persist();
-                                }
-                                Err(e) => {
-                                    let msg = format!("File read error: {e}");
-                                    self.push_log(&msg);
-                                    self.set_toast(msg, true);
-                                }
-                            }
-                        }
+                    {
+                        self.launch_archive_inspect(ui.ctx(), file);
                     }
                 });
 
@@ -2069,14 +3168,7 @@ impl GuardApp {
                         }
                     });
                     if let Some(idx) = remove_arch {
-                        if idx < self.vault.archives.len() {
-                            self.vault.archives.remove(idx);
-                            self.selected_archive_idx = self
-                                .selected_archive_idx
-                                .min(self.vault.archives.len().saturating_sub(1));
-                            self.bump_vault();
-                            self.persist();
-                        }
+                        self.pending_confirm = Some(PendingConfirm::RemoveArchive(idx));
                     }
 
                     if let Some(arch) = self.vault.archives.get(self.selected_archive_idx) {
@@ -2136,18 +3228,43 @@ impl GuardApp {
         });
     }
 
+    fn launch_archive_inspect(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.busy {
+            return;
+        }
+        let (job_id, cancel) = self.begin_job("Inspecting Data Archive");
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        self.push_log(format!("Inspecting archive: {}", path.display()));
+        let handle = self.rt.spawn_blocking(move || {
+            let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
+            let res = inspect_data_archive_with_progress(&path, &cancel, |done, total| {
+                let _ = tx.send(WorkerMsg::ScanProgress(job_id, done, total));
+                ctx_c.request_repaint();
+            })
+            .map_err(|e| e.to_string());
+            guard.disarm();
+            let _ = tx.send(WorkerMsg::ArchiveInspectDone(job_id, res));
+            ctx_c.request_repaint();
+        });
+        self.active_job_handle = Some(handle);
+    }
+
     fn draw_brokers(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
         section_header(
             ui,
             &p,
             "Data Broker Erasure Center",
-            "Filter 1,340+ data brokers, generate GDPR/CCPA/DPDP erasure emails, dispatch via SMTP or mailto, and track status.",
+            "Filter 1,340+ data brokers, generate GDPR/CCPA/DPDP erasure emails, dispatch single or batch SMTP, track deadlines, and escalate.",
         );
 
         let mut pending_open: Option<(String, bool)> = None;
 
-        if let Some(auth) = self.catalog.find_authority(&self.vault.identity.country) {
+        if let Some(auth) = self.catalog.find_authority_for_location(
+            &self.vault.identity.country,
+            &self.vault.identity.state_region,
+        ) {
             subcard_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -2167,226 +3284,474 @@ impl GuardApp {
             ui.add_space(6.0);
         }
 
+        let mut smtp_changed = false;
         card_frame(&p).show(ui, |ui| {
-            egui::CollapsingHeader::new("SMTP Settings (for Direct Erasure Emails)").show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Presets:").size(11.5).color(p.text_muted));
-                    for (name, host, port) in [
-                        ("Gmail", "smtp.gmail.com", 587u16),
-                        ("Outlook", "smtp.office365.com", 587u16),
-                        ("Fastmail", "smtp.fastmail.com", 587u16),
-                    ] {
-                        if ui.small_button(name).clicked() {
-                            self.vault.smtp.host = host.to_string();
-                            self.vault.smtp.port = port;
+            egui::CollapsingHeader::new("SMTP Settings (for Direct & Batch Erasure Emails)").show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Presets:").size(11.5).color(p.text_muted));
+                        for (name, host, port) in [
+                            ("Gmail (587)", "smtp.gmail.com", 587u16),
+                            ("Gmail (465 TLS)", "smtp.gmail.com", 465u16),
+                            ("Outlook", "smtp.office365.com", 587u16),
+                            ("Fastmail", "smtp.fastmail.com", 587u16),
+                        ] {
+                            if ui.small_button(name).clicked() {
+                                self.vault.smtp.host = host.to_string();
+                                self.vault.smtp.port = port;
+                                smtp_changed = true;
+                            }
                         }
-                    }
-                });
-                egui::Grid::new("smtp_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("SMTP Host:");
-                        ui.text_edit_singleline(&mut self.vault.smtp.host);
-                        ui.end_row();
-                        ui.label("Port (STARTTLS):");
-                        ui.add(egui::DragValue::new(&mut self.vault.smtp.port));
-                        ui.end_row();
-                        ui.label("Username / Email:");
-                        ui.text_edit_singleline(&mut self.vault.smtp.username);
-                        ui.end_row();
-                        ui.label("App Password:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.vault.smtp.password)
-                                .password(true),
-                        );
-                        ui.end_row();
                     });
-            });
+                    egui::Grid::new("smtp_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("SMTP Host:");
+                            smtp_changed |=
+                                ui.text_edit_singleline(&mut self.vault.smtp.host).changed();
+                            ui.end_row();
+                            ui.label("Port (587 STARTTLS / 465 TLS):");
+                            smtp_changed |= ui
+                                .add(egui::DragValue::new(&mut self.vault.smtp.port))
+                                .changed();
+                            ui.end_row();
+                            ui.label("Username:");
+                            smtp_changed |=
+                                ui.text_edit_singleline(&mut self.vault.smtp.username).changed();
+                            ui.end_row();
+                            ui.label("From Email (optional):");
+                            smtp_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.vault.smtp.from_email)
+                                        .hint_text("Defaults to Username or primary identity email"),
+                                )
+                                .changed();
+                            ui.end_row();
+                            ui.label("From Display Name:");
+                            smtp_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.vault.smtp.from_name)
+                                        .hint_text("Optional sender name"),
+                                )
+                                .changed();
+                            ui.end_row();
+                            ui.label("App Password:");
+                            smtp_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.vault.smtp.password)
+                                        .password(true),
+                                )
+                                .changed();
+                            ui.end_row();
+                        });
+                },
+            );
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.broker_search)
                         .hint_text("Search broker name, category, or email...")
-                        .desired_width(250.0),
+                        .desired_width(230.0),
                 );
                 ui.checkbox(&mut self.broker_email_only, "Email-capable only");
+                ui.checkbox(&mut self.broker_overdue_only, "Overdue only");
+                egui::ComboBox::from_id_salt("broker_status_filter")
+                    .selected_text(
+                        self.broker_status_filter
+                            .as_ref()
+                            .map(|s| s.label())
+                            .unwrap_or("All Status"),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.broker_status_filter, None, "All Status");
+                        for s in BrokerStatus::all() {
+                            ui.selectable_value(
+                                &mut self.broker_status_filter,
+                                Some(s.clone()),
+                                s.label(),
+                            );
+                        }
+                    });
                 for r in ["all", "global", "us", "eu", "uk", "in", "ca", "au"] {
                     ui.selectable_value(&mut self.broker_region, r.to_string(), r.to_uppercase());
                 }
             });
         });
+        if smtp_changed {
+            self.schedule_save();
+        }
 
         self.cache.ensure_brokers_filtered(
+            &self.catalog,
+            &self.vault,
+            self.vault_version,
             &self.broker_search,
             &self.broker_region,
             self.broker_email_only,
+            &self.broker_status_filter,
+            self.broker_overdue_only,
         );
         let filtered_len = self.cache.broker_filtered.len();
+        let catalog_total = self.catalog.brokers().len();
 
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(format!(
-                "Displaying {} matching brokers (catalog total: {})",
-                filtered_len,
-                self.catalog.brokers.len()
-            ))
-            .size(12.0)
-            .color(p.text_muted),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Displaying {} matching brokers (catalog total: {})",
+                    filtered_len, catalog_total
+                ))
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.separator();
+            if ui
+                .small_button(format!("Select Visible (cap {})", self.batch_smtp_cap))
+                .clicked()
+            {
+                let brokers = self.catalog.brokers();
+                let mut added = 0usize;
+                for &b_idx in &self.cache.broker_filtered {
+                    if self.selected_broker_ids.len() >= self.batch_smtp_cap {
+                        break;
+                    }
+                    let b = &brokers[b_idx];
+                    if !b.email.trim().is_empty() && self.selected_broker_ids.insert(b.id.clone()) {
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.set_toast(
+                        format!(
+                            "Selected {} email-capable broker(s) ({} total selected).",
+                            added,
+                            self.selected_broker_ids.len()
+                        ),
+                        false,
+                    );
+                }
+            }
+            if !self.selected_broker_ids.is_empty() && ui.small_button("Clear Selection").clicked()
+            {
+                self.selected_broker_ids.clear();
+            }
+            ui.label(egui::RichText::new("Delay(s):").size(11.0).color(p.text_muted));
+            ui.add(egui::DragValue::new(&mut self.batch_smtp_delay_secs).range(3..=10));
+            ui.label(egui::RichText::new("Cap:").size(11.0).color(p.text_muted));
+            egui::ComboBox::from_id_salt("batch_cap_combo")
+                .width(56.0)
+                .selected_text(self.batch_smtp_cap.to_string())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.batch_smtp_cap, 25, "25");
+                    ui.selectable_value(&mut self.batch_smtp_cap, 50, "50");
+                });
+            let sel_count = self.selected_broker_ids.len();
+            if ui
+                .add_enabled(
+                    !self.busy && sel_count > 0,
+                    accent_button(&format!("Queue Batch SMTP ({sel_count})"), &p),
+                )
+                .clicked()
+            {
+                let mut indices = Vec::new();
+                for bid in &self.selected_broker_ids {
+                    if let Some(&idx) = self.cache.broker_id_to_idx.get(bid) {
+                        indices.push(idx);
+                    }
+                }
+                indices.sort_unstable();
+                indices.truncate(self.batch_smtp_cap);
+                if !indices.is_empty() {
+                    self.pending_confirm = Some(PendingConfirm::BatchSmtp {
+                        indices,
+                        delay_secs: self.batch_smtp_delay_secs,
+                    });
+                }
+            }
+        });
         ui.add_space(4.0);
 
         let mut broker_status_changed = false;
+        let mut broker_notes_changed = false;
         let mut send_smtp_broker_idx: Option<usize> = None;
         let mut selected_broker_update: Option<String> = None;
+        let mut escalation_broker_update: Option<String> = None;
 
         {
             let filtered_indices = &self.cache.broker_filtered;
-            let brokers = &self.catalog.brokers;
+            let brokers = self.catalog.brokers();
             let vault = &mut self.vault;
+            let selected_ids = &mut self.selected_broker_ids;
             let busy = self.busy;
+            let today = Utc::now().date_naive();
+            let sender_email = resolve_sender_email(&vault.smtp, &vault.identity).to_string();
 
             egui::ScrollArea::vertical()
                 .id_salt("brokers_scroll")
                 .max_height(340.0)
                 .auto_shrink([false, false])
-                .show_rows(ui, BROKER_ROW_HEIGHT, filtered_indices.len(), |ui, row_range| {
-                    for row_idx in row_range {
-                        let b_idx = filtered_indices[row_idx];
-                        let b = &brokers[b_idx];
-                        let st = vault
-                            .broker_records
-                            .get(&b.id)
-                            .map(|r| r.status.clone())
-                            .unwrap_or(BrokerStatus::NotSent);
+                .show_rows(
+                    ui,
+                    BROKER_ROW_HEIGHT,
+                    filtered_indices.len(),
+                    |ui, row_range| {
+                        for row_idx in row_range {
+                            let b_idx = filtered_indices[row_idx];
+                            let b = &brokers[b_idx];
+                            let rec_clone = vault.broker_records.get(&b.id).cloned();
+                            let st = rec_clone
+                                .as_ref()
+                                .map(|r| r.status.clone())
+                                .unwrap_or(BrokerStatus::NotSent);
+                            let overdue = rec_clone
+                                .as_ref()
+                                .and_then(|r| broker_overdue_days(b, r, today));
 
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), BROKER_ROW_HEIGHT - 4.0),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                card_frame(&p).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(egui::RichText::new(&b.name).size(14.0).strong());
-                                        pill(ui, &b.region.to_uppercase(), p.info);
-                                        if !b.category.is_empty() {
-                                            pill(ui, &b.category, p.text_muted);
-                                        }
-                                        if !b.email.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(&b.email)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(p.accent),
-                                            );
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let mut new_st = st.clone();
-                                                egui::ComboBox::from_id_salt(format!(
-                                                    "bst_{}",
-                                                    b.id
-                                                ))
-                                                .width(110.0)
-                                                .selected_text(new_st.label())
-                                                .show_ui(ui, |ui| {
-                                                    for opt in BrokerStatus::all() {
-                                                        ui.selectable_value(
-                                                            &mut new_st,
-                                                            opt.clone(),
-                                                            opt.label(),
-                                                        );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), BROKER_ROW_HEIGHT - 4.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    card_frame(&p).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            if !b.email.trim().is_empty() {
+                                                let mut checked = selected_ids.contains(&b.id);
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    if checked {
+                                                        selected_ids.insert(b.id.clone());
+                                                    } else {
+                                                        selected_ids.remove(&b.id);
                                                     }
-                                                });
-                                                if new_st != st {
-                                                    vault.broker_records.insert(
-                                                        b.id.clone(),
-                                                        BrokerRecord {
-                                                            broker_id: b.id.clone(),
-                                                            status: new_st,
-                                                            updated_at: Utc::now()
-                                                                .format("%Y-%m-%d")
-                                                                .to_string(),
-                                                            notes: String::new(),
-                                                        },
-                                                    );
-                                                    broker_status_changed = true;
                                                 }
-                                            },
-                                        );
-                                    });
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(&b.name).size(14.0).strong(),
+                                            );
+                                            pill(ui, &b.region.to_uppercase(), p.info);
+                                            if !b.category.is_empty() {
+                                                pill(ui, &b.category, p.text_muted);
+                                            }
+                                            if let Some(days) = overdue {
+                                                pill(ui, &format!("Overdue {days}d"), p.danger);
+                                            }
+                                            if !b.email.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(&b.email)
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(p.accent),
+                                                );
+                                            }
 
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if !b.email.is_empty() {
-                                            if ui
-                                                .add_enabled(
-                                                    !busy,
-                                                    accent_button("Send via SMTP", &p),
-                                                )
-                                                .clicked()
-                                            {
-                                                send_smtp_broker_idx = Some(b_idx);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let mut new_st = st.clone();
+                                                    egui::ComboBox::from_id_salt(format!(
+                                                        "bst_{}",
+                                                        b.id
+                                                    ))
+                                                    .width(110.0)
+                                                    .selected_text(new_st.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for opt in BrokerStatus::all() {
+                                                            ui.selectable_value(
+                                                                &mut new_st,
+                                                                opt.clone(),
+                                                                opt.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                    if new_st != st {
+                                                        let preserved_notes = rec_clone
+                                                            .as_ref()
+                                                            .map(|r| r.notes.clone())
+                                                            .unwrap_or_default();
+                                                        vault.broker_records.insert(
+                                                            b.id.clone(),
+                                                            BrokerRecord {
+                                                                broker_id: b.id.clone(),
+                                                                status: new_st,
+                                                                updated_at: Utc::now()
+                                                                    .format("%Y-%m-%d")
+                                                                    .to_string(),
+                                                                notes: preserved_notes,
+                                                            },
+                                                        );
+                                                        broker_status_changed = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if !b.email.is_empty() {
+                                                if ui
+                                                    .add_enabled(
+                                                        !busy,
+                                                        accent_button("Send via SMTP", &p),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    send_smtp_broker_idx = Some(b_idx);
+                                                }
+                                                if ui.small_button("Open Mail App").clicked()
+                                                    && let Some(mailto) = build_mailto_url(
+                                                        b,
+                                                        &vault.identity,
+                                                        &sender_email,
+                                                    )
+                                                {
+                                                    pending_open = Some((mailto, true));
+                                                }
                                             }
-                                            if ui.small_button("Open Mail App").clicked()
-                                                && let Some(mailto) = build_mailto_url(
-                                                    b,
-                                                    &vault.identity,
-                                                    &vault.smtp.username,
-                                                )
+                                            if !b.opt_out_url.is_empty()
+                                                && ui.small_button("Opt-Out Form").clicked()
                                             {
-                                                pending_open = Some((mailto, true));
+                                                pending_open =
+                                                    Some((b.opt_out_url.clone(), false));
                                             }
-                                        }
-                                        if !b.opt_out_url.is_empty()
-                                            && ui.small_button("Opt-Out Form").clicked()
-                                        {
-                                            pending_open = Some((b.opt_out_url.clone(), false));
-                                        }
-                                        if ui.small_button("Preview Template").clicked() {
-                                            selected_broker_update = Some(b.id.clone());
+                                            if ui.small_button("Preview Template").clicked() {
+                                                selected_broker_update = Some(b.id.clone());
+                                            }
+                                            if overdue.is_some()
+                                                && ui
+                                                    .add(danger_button("Escalate", &p).small())
+                                                    .clicked()
+                                            {
+                                                escalation_broker_update = Some(b.id.clone());
+                                            }
+                                            if let Some(ref r) = rec_clone
+                                                && !r.updated_at.is_empty()
+                                            {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Updated {}",
+                                                        r.updated_at
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(p.text_muted),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
+                                        let mut notes_buf = rec_clone
+                                            .as_ref()
+                                            .map(|r| r.notes.clone())
+                                            .unwrap_or_default();
+                                        let notes_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut notes_buf)
+                                                .hint_text("Ticket #, confirmation notes...")
+                                                .desired_width(ui.available_width()),
+                                        );
+                                        if notes_resp.changed() {
+                                            let entry = vault
+                                                .broker_records
+                                                .entry(b.id.clone())
+                                                .or_insert_with(|| BrokerRecord {
+                                                    broker_id: b.id.clone(),
+                                                    status: BrokerStatus::NotSent,
+                                                    updated_at: Utc::now()
+                                                        .format("%Y-%m-%d")
+                                                        .to_string(),
+                                                    notes: String::new(),
+                                                });
+                                            entry.notes = notes_buf;
+                                            broker_notes_changed = true;
                                         }
                                     });
-                                });
-                            },
-                        );
-                        ui.add_space(4.0);
-                    }
-                });
+                                },
+                            );
+                            ui.add_space(4.0);
+                        }
+                    },
+                );
         }
 
         if let Some(bid) = selected_broker_update {
             self.selected_broker_id = Some(bid);
+            self.escalation_broker_id = None;
+        }
+        if let Some(bid) = escalation_broker_update {
+            self.escalation_broker_id = Some(bid);
         }
         if broker_status_changed {
             self.bump_vault();
-            self.persist();
+            self.schedule_save();
+        } else if broker_notes_changed {
+            self.schedule_save();
         }
         if let Some(b_idx) = send_smtp_broker_idx {
-            let broker = self.catalog.brokers[b_idx].clone();
-            self.busy = true;
-            self.active_job = format!("Emailing {}", broker.name);
-            let smtp = self.vault.smtp.clone();
-            let id = self.vault.identity.clone();
-            let tx = self.tx.clone();
-            let ctx_c = ui.ctx().clone();
-            self.rt.spawn(async move {
-                let res = send_erasure_email(&smtp, &broker, &id)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(WorkerMsg::BrokerSent(broker.id, res));
-                ctx_c.request_repaint();
-            });
+            self.pending_confirm = Some(PendingConfirm::SendSmtp(b_idx));
         }
         if let Some((url, allow_mailto)) = pending_open {
             self.open_external_url(&url, allow_mailto);
         }
 
         let mut copied_body = false;
-        if let Some((subj, body)) = self.cache.ensure_erasure_preview(
+        let mut escalation_open: Option<String> = None;
+        if let Some(ref esc_bid) = self.escalation_broker_id.clone()
+            && let Some(&idx) = self.cache.broker_id_to_idx.get(esc_bid)
+        {
+            let broker = &self.catalog.brokers()[idx];
+            let rec = self
+                .vault
+                .broker_records
+                .get(esc_bid)
+                .cloned()
+                .unwrap_or(BrokerRecord {
+                    broker_id: esc_bid.clone(),
+                    status: BrokerStatus::Emailed,
+                    updated_at: String::new(),
+                    notes: String::new(),
+                });
+            let auth = self.catalog.find_authority_for_location(
+                &self.vault.identity.country,
+                &self.vault.identity.state_region,
+            );
+            let sender = resolve_sender_email(&self.vault.smtp, &self.vault.identity);
+            let (subj, body) = build_escalation_email(broker, &rec, &self.vault.identity, auth, sender);
+            ui.add_space(8.0);
+            card_frame(&p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    pill(ui, "ESCALATION", p.danger);
+                    ui.label(egui::RichText::new(&subj).strong().color(p.danger));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.escalation_broker_id = None;
+                        }
+                        if ui.small_button("Copy Escalation").clicked() {
+                            ui.ctx().copy_text(body.clone());
+                            copied_body = true;
+                        }
+                        if !broker.email.trim().is_empty()
+                            && ui.small_button("Open Mail App").clicked()
+                            && let Some(mailto) = build_escalation_mailto(
+                                broker,
+                                &rec,
+                                &self.vault.identity,
+                                auth,
+                                sender,
+                            )
+                        {
+                            escalation_open = Some(mailto);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("broker_escalation_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.monospace(&body);
+                    });
+            });
+        } else if let Some((subj, body)) = self.cache.ensure_erasure_preview(
             &self.catalog,
             self.selected_broker_id.as_deref(),
             &self.vault,
@@ -2416,8 +3781,11 @@ impl GuardApp {
                     });
             });
         }
+        if let Some(mailto) = escalation_open {
+            self.open_external_url(&mailto, true);
+        }
         if copied_body {
-            self.set_toast("Copied erasure email body to clipboard.", false);
+            self.set_toast("Copied email template body to clipboard.", false);
         }
     }
 
@@ -2427,7 +3795,7 @@ impl GuardApp {
             ui,
             &p,
             "Personal Exposure Dorks & Search De-Indexing",
-            "Run targeted Google/DuckDuckGo self-audits for leaked documents, pastes, and phone formats.",
+            "Run targeted Google/DuckDuckGo self-audits for leaked documents, pastes, location mentions, and phone formats.",
         );
 
         let mut pending_open: Option<String> = None;
@@ -2531,34 +3899,58 @@ impl GuardApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Presets:").size(11.5).color(p.text_muted));
                     for (label, ep, model) in [
-                        ("Ollama Local", "http://localhost:11434/v1/chat/completions", "llama3.2"),
-                        ("LM Studio", "http://localhost:1234/v1/chat/completions", "local-model"),
-                        ("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
-                        ("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-4o-mini"),
+                        (
+                            "Ollama Local",
+                            "http://localhost:11434/v1/chat/completions",
+                            "llama3.2",
+                        ),
+                        (
+                            "LM Studio",
+                            "http://localhost:1234/v1/chat/completions",
+                            "local-model",
+                        ),
+                        (
+                            "OpenAI",
+                            "https://api.openai.com/v1/chat/completions",
+                            "gpt-4o-mini",
+                        ),
+                        (
+                            "OpenRouter",
+                            "https://openrouter.ai/api/v1/chat/completions",
+                            "openai/gpt-4o-mini",
+                        ),
                     ] {
                         if ui.small_button(label).clicked() {
                             self.vault.ai.endpoint = ep.to_string();
                             self.vault.ai.model = model.to_string();
+                            self.schedule_save();
                         }
                     }
                 });
                 ui.add_space(4.0);
+                let mut ai_changed = false;
                 egui::Grid::new("ai_grid")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Chat Completions Endpoint:");
-                        ui.text_edit_singleline(&mut self.vault.ai.endpoint);
+                        ai_changed |= ui.text_edit_singleline(&mut self.vault.ai.endpoint).changed();
                         ui.end_row();
                         ui.label("Model:");
-                        ui.text_edit_singleline(&mut self.vault.ai.model);
+                        ai_changed |= ui.text_edit_singleline(&mut self.vault.ai.model).changed();
                         ui.end_row();
                         ui.label("API Key (optional for local):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.vault.ai.api_key).password(true),
-                        );
+                        ai_changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.vault.ai.api_key)
+                                    .password(true),
+                            )
+                            .changed();
                         ui.end_row();
                     });
+                if ai_changed {
+                    self.schedule_save();
+                }
             });
 
             ui.add_space(6.0);
@@ -2567,59 +3959,85 @@ impl GuardApp {
                     self.vault.ai_narrative = generate_offline_ai_summary(&self.vault);
                     self.cache.narrative_dirty_since = None;
                     self.bump_narrative();
-                    self.persist();
+                    self.schedule_save();
                     self.set_toast("Generated offline privacy action plan.", false);
                 }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Generate with BYO AI"))
                     .clicked()
                 {
-                    self.busy = true;
-                    self.active_job = "Generating AI Report".to_string();
+                    let (job_id, _cancel) = self.begin_job("Generating AI Report");
                     let vault_c = self.vault.clone();
                     let ai_c = self.vault.ai.clone();
                     let tx = self.tx.clone();
                     let ctx_c = ui.ctx().clone();
                     self.push_log("Generating AI narrative...");
-                    self.rt.spawn(async move {
+                    let handle = self.rt.spawn(async move {
+                        let mut guard = WorkerGuard::new(tx.clone(), Some(ctx_c.clone()), job_id);
                         let res = generate_byo_ai_narrative(&vault_c, &ai_c)
                             .await
                             .map_err(|e| e.to_string());
-                        let _ = tx.send(WorkerMsg::AiDone(res));
+                        guard.disarm();
+                        let _ = tx.send(WorkerMsg::AiDone(job_id, res));
                         ctx_c.request_repaint();
                     });
+                    self.active_job_handle = Some(handle);
                 }
-                if ui.button("Export Markdown (.md)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("Export Markdown (.md)").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .set_file_name("FxckPrivicy_Guard_Report.md")
                         .save_file()
-                    {
-                        let _ = std::fs::write(&path, render_markdown_report(&self.vault));
-                        let msg = format!("Exported Markdown to {}", path.display());
-                        self.push_log(&msg);
-                        self.set_toast(msg, false);
+                {
+                    let content = render_markdown_report(&self.vault);
+                    match write_private_atomic(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            let msg = format!("Exported Markdown to {}", path.display());
+                            self.push_log(&msg);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => {
+                            let msg = format!("Markdown export failed: {e}");
+                            self.push_log(&msg);
+                            self.set_toast(msg, true);
+                        }
                     }
                 }
-                if ui.button("Export HTML (.html)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("Export HTML (.html)").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .set_file_name("FxckPrivicy_Guard_Report.html")
                         .save_file()
-                    {
-                        let _ = std::fs::write(&path, render_html_report(&self.vault));
-                        let msg = format!("Exported HTML to {}", path.display());
-                        self.push_log(&msg);
-                        self.set_toast(msg, false);
+                {
+                    let content = render_html_report(&self.vault);
+                    match write_private_atomic(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            let msg = format!("Exported HTML to {}", path.display());
+                            self.push_log(&msg);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => {
+                            let msg = format!("HTML export failed: {e}");
+                            self.push_log(&msg);
+                            self.set_toast(msg, true);
+                        }
                     }
                 }
-                if ui.button("Export JSON (.json)").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
+                if ui.button("Export JSON (.json)").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
                         .set_file_name("FxckPrivicy_Guard_Report.json")
                         .save_file()
-                    {
-                        let _ = std::fs::write(&path, render_json_report(&self.vault));
-                        let msg = format!("Exported JSON to {}", path.display());
-                        self.push_log(&msg);
-                        self.set_toast(msg, false);
+                {
+                    let content = render_json_report(&self.vault);
+                    match write_private_atomic(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            let msg = format!("Exported JSON to {}", path.display());
+                            self.push_log(&msg);
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => {
+                            let msg = format!("JSON export failed: {e}");
+                            self.push_log(&msg);
+                            self.set_toast(msg, true);
+                        }
                     }
                 }
                 if ui.button("Copy Report").clicked() {
@@ -2650,6 +4068,7 @@ impl GuardApp {
                     {
                         self.bump_narrative();
                         self.cache.mark_narrative_typing(Instant::now());
+                        self.schedule_save();
                     }
                 });
 
@@ -2689,6 +4108,9 @@ impl eframe::App for GuardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_worker();
         self.handle_shortcuts(ui.ctx());
+        self.maybe_flush_debounced_save(ui.ctx());
+        self.draw_confirm_modal(ui.ctx());
+        self.draw_add_finding_modal(ui.ctx());
 
         let sidebar_frame = egui::Frame::new()
             .fill(self.palette.bg_sidebar)
@@ -2710,6 +4132,7 @@ impl eframe::App for GuardApp {
         egui::CentralPanel::default()
             .frame(main_frame)
             .show(ui, |ui| {
+                self.draw_corrupt_recovery_banner(ui);
                 self.draw_toast(ui);
                 match self.tab {
                     Tab::Dashboard => self.draw_dashboard(ui),
@@ -2721,6 +4144,12 @@ impl eframe::App for GuardApp {
                     Tab::AiReport => self.draw_reports(ui),
                 }
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.vault_dirty_since.is_some() || self.save_in_flight {
+            let _ = save_vault(&self.vault_path, &self.vault);
+        }
     }
 }
 
@@ -2748,6 +4177,9 @@ mod tests {
             decision: Decision::Pending,
             status: ItemStatus::Open,
             discovered_at: "2026-12-22".into(),
+            last_seen_at: None,
+            last_verified_at: None,
+            verification_status: None,
         }
     }
 
@@ -2762,9 +4194,31 @@ mod tests {
     }
 
     #[test]
+    fn worker_guard_notifies_on_panic_and_not_when_disarmed() {
+        let (tx, rx) = mpsc::channel();
+        let tx_panic = tx.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = WorkerGuard::new(tx_panic, None, 42);
+            panic!("simulated worker panic");
+        });
+        assert!(handle.join().is_err());
+        match rx.try_recv() {
+            Ok(WorkerMsg::JobPanicked(42)) => {}
+            other => panic!("expected JobPanicked(42), got {:?}", other.is_ok()),
+        }
+
+        // Disarmed guard should NOT send JobPanicked
+        {
+            let mut guard = WorkerGuard::new(tx, None, 43);
+            guard.disarm();
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn view_cache_computes_single_pass_counts_sorts_difficulty_and_invalidates() {
         let catalog = Catalog::load().expect("catalog");
-        let mut cache = UiViewCache::new(&catalog);
+        let mut cache = UiViewCache::new();
         let mut vault = PrivacyVault::default();
         vault
             .findings
@@ -2792,7 +4246,7 @@ mod tests {
 
         // Semantic difficulty sorting via precomputed keys
         let sorted = cache.ensure_vault_filtered(
-            &vault.findings,
+            &vault,
             1,
             "",
             &None,
@@ -2802,6 +4256,9 @@ mod tests {
             VaultSort::Difficulty,
             true,
             false,
+            false,
+            false,
+            false,
         );
         let ordered_platforms: Vec<&str> = sorted
             .iter()
@@ -2809,14 +4266,47 @@ mod tests {
             .collect();
         assert_eq!(ordered_platforms, vec!["Alpha", "Gamma", "Zeta", "Beta"]);
 
-        // Broker filtering returns indices without cloning BrokerInfo
-        let brokers_all = cache.ensure_brokers_filtered("", "all", false);
-        assert_eq!(brokers_all.len(), 150);
-        let brokers_spokeo = cache.ensure_brokers_filtered("spokeo", "all", false);
+        // Broker filtering returns all matching brokers without 150 cap
+        let brokers_all = cache.ensure_brokers_filtered(
+            &catalog,
+            &vault,
+            1,
+            "",
+            "all",
+            false,
+            &None,
+            false,
+        );
+        assert_eq!(brokers_all.len(), catalog.brokers().len());
+        assert!(brokers_all.len() > 150);
+
+        // UK jurisdiction filter matches countries:["gb"]
+        let brokers_uk = cache.ensure_brokers_filtered(
+            &catalog,
+            &vault,
+            1,
+            "",
+            "uk",
+            false,
+            &None,
+            false,
+        );
+        assert!(!brokers_uk.is_empty());
+
+        let brokers_spokeo = cache.ensure_brokers_filtered(
+            &catalog,
+            &vault,
+            1,
+            "spokeo",
+            "all",
+            false,
+            &None,
+            false,
+        );
         assert!(!brokers_spokeo.is_empty());
         assert!(brokers_spokeo
             .iter()
-            .all(|&idx| catalog.brokers[idx].name.to_lowercase().contains("spokeo")));
+            .all(|&idx| catalog.brokers()[idx].name.to_lowercase().contains("spokeo")));
 
         // Report preview caching & narrative typing debounce
         let t0 = Instant::now();

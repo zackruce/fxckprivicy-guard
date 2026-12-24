@@ -9,6 +9,7 @@ pub const MAX_PROBE_BODY_BYTES: usize = 512 * 1024;
 /// Default maximum decompressed bytes read for structured JSON API responses (2 MiB).
 pub const MAX_API_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum bytes read for HTTP error diagnostics (64 KiB).
+#[allow(dead_code)]
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Reads a response body up to `max_bytes` of decompressed data and stops reading early.
