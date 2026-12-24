@@ -2,8 +2,10 @@ mod actions;
 mod catalog;
 mod connectors;
 mod models;
+mod net_guard;
 mod scanner;
 mod ui;
+mod url_guard;
 mod vault;
 
 use crate::actions::ai_report::{

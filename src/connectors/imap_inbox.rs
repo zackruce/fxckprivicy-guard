@@ -13,21 +13,74 @@ use tokio::time::timeout;
 use tokio_native_tls::TlsConnector;
 
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(20);
+const IMAP_MAX_LINE_BYTES: usize = 64 * 1024;
+const IMAP_MAX_LINES_PER_RESPONSE: usize = 5_000;
 
-async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    io_timeout: Duration,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = timeout(io_timeout, reader.fill_buf())
+            .await
+            .context("IMAP read timed out")??;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                anyhow::bail!("IMAP response line exceeded {max_bytes} bytes");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = available.len();
+            if buf.len().saturating_add(len) > max_bytes {
+                anyhow::bail!("IMAP response line exceeded {max_bytes} bytes");
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+    let line = String::from_utf8_lossy(&buf)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
+    Ok(Some(line))
+}
+
+async fn write_all_timed<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    io_timeout: Duration,
+) -> Result<()> {
+    timeout(io_timeout, writer.write_all(data))
+        .await
+        .context("IMAP write timed out")??;
+    Ok(())
+}
+
+async fn read_until_tag_with_limits<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     tag: &str,
+    max_line_bytes: usize,
+    max_lines: usize,
+    io_timeout: Duration,
 ) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = timeout(IMAP_IO_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .context("IMAP read timed out")??;
-        if n == 0 {
+        let Some(trimmed) = read_bounded_line(reader, max_line_bytes, io_timeout).await? else {
             break;
+        };
+        if lines.len() >= max_lines {
+            anyhow::bail!("IMAP response exceeded maximum of {max_lines} lines");
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
         let is_done = trimmed.starts_with(tag);
         lines.push(trimmed);
         if is_done {
@@ -35,6 +88,20 @@ async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
         }
     }
     Ok(lines)
+}
+
+async fn read_until_tag<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    tag: &str,
+) -> Result<Vec<String>> {
+    read_until_tag_with_limits(
+        reader,
+        tag,
+        IMAP_MAX_LINE_BYTES,
+        IMAP_MAX_LINES_PER_RESPONSE,
+        IMAP_IO_TIMEOUT,
+    )
+    .await
 }
 
 fn quote_imap(s: &str) -> String {
@@ -77,11 +144,10 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
     let (read_half, mut write_half) = tokio::io::split(tls_stream);
     let mut reader = BufReader::new(read_half);
 
-    // Read server greeting
-    let mut greeting = String::new();
-    timeout(IMAP_IO_TIMEOUT, reader.read_line(&mut greeting))
+    // Read server greeting (bounded)
+    let _greeting = read_bounded_line(&mut reader, IMAP_MAX_LINE_BYTES, IMAP_IO_TIMEOUT)
         .await
-        .context("IMAP greeting timed out")??;
+        .context("IMAP greeting failed")?;
 
     // Login
     let login_cmd = format!(
@@ -89,7 +155,7 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
         quote_imap(cfg.username.trim()),
         quote_imap(&cfg.password)
     );
-    write_half.write_all(login_cmd.as_bytes()).await?;
+    write_all_timed(&mut write_half, login_cmd.as_bytes(), IMAP_IO_TIMEOUT).await?;
     let login_resp = read_until_tag(&mut reader, "A001 ").await?;
     if !login_resp.last().is_some_and(|l| l.contains("A001 OK")) {
         anyhow::bail!(
@@ -99,12 +165,12 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
     }
 
     // Strictly read-only mailbox open
-    write_half.write_all(b"A002 EXAMINE INBOX\r\n").await?;
+    write_all_timed(&mut write_half, b"A002 EXAMINE INBOX\r\n", IMAP_IO_TIMEOUT).await?;
     let _ = read_until_tag(&mut reader, "A002 ").await?;
 
     // Search common account registration subjects
     let search_cmd = "A003 SEARCH OR SUBJECT \"verify\" OR SUBJECT \"welcome\" OR SUBJECT \"confirm\" SUBJECT \"activate\"\r\n";
-    write_half.write_all(search_cmd.as_bytes()).await?;
+    write_all_timed(&mut write_half, search_cmd.as_bytes(), IMAP_IO_TIMEOUT).await?;
     let search_lines = read_until_tag(&mut reader, "A003 ").await?;
 
     let mut msg_ids: Vec<String> = Vec::new();
@@ -133,7 +199,7 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
         let tag = format!("F{idx:03}");
         let fetch_cmd =
             format!("{tag} FETCH {seq} (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])\r\n");
-        write_half.write_all(fetch_cmd.as_bytes()).await?;
+        write_all_timed(&mut write_half, fetch_cmd.as_bytes(), IMAP_IO_TIMEOUT).await?;
         let lines = read_until_tag(&mut reader, &format!("{tag} ")).await?;
 
         let mut cur_from = String::new();
@@ -197,7 +263,7 @@ pub async fn scan_imap_signups(catalog: &Catalog, cfg: &ImapConfig) -> Result<Ve
         }
     }
 
-    let _ = write_half.write_all(b"A999 LOGOUT\r\n").await;
+    let _ = write_all_timed(&mut write_half, b"A999 LOGOUT\r\n", IMAP_IO_TIMEOUT).await;
     Ok(findings)
 }
 
@@ -216,5 +282,32 @@ mod tests {
         let (addr, root) = extract_email_domain("Team <no-reply@mail.github.com>").unwrap();
         assert_eq!(addr, "no-reply@mail.github.com");
         assert_eq!(root, "github.com");
+    }
+
+    #[tokio::test]
+    async fn imap_read_rejects_overlong_line_and_excessive_lines() {
+        let endless = vec![b'X'; 2048];
+        let mut reader = BufReader::new(endless.as_slice());
+        let err = read_bounded_line(&mut reader, 512, Duration::from_secs(1))
+            .await
+            .expect_err("overlong line must fail");
+        assert!(err.to_string().contains("exceeded 512 bytes"));
+
+        let many_lines = "* OK line\r\n".repeat(20);
+        let mut reader2 = BufReader::new(many_lines.as_bytes());
+        let err2 = read_until_tag_with_limits(&mut reader2, "A001 ", 1024, 5, Duration::from_secs(1))
+            .await
+            .expect_err("excessive line count must fail");
+        assert!(err2.to_string().contains("maximum of 5 lines"));
+    }
+
+    #[tokio::test]
+    async fn imap_write_times_out_on_stalled_peer() {
+        let (mut client, _server_unpolled) = tokio::io::duplex(16);
+        let payload = vec![b'A'; 1024];
+        let err = write_all_timed(&mut client, &payload, Duration::from_millis(50))
+            .await
+            .expect_err("stalled write must time out");
+        assert!(err.to_string().contains("timed out"));
     }
 }

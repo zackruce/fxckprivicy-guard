@@ -1,6 +1,8 @@
 use crate::models::{
     AiConfig, BrokerStatus, Confidence, Decision, Finding, FindingKind, ItemStatus, PrivacyVault,
 };
+use crate::net_guard::{read_bytes_strict, read_text_bounded, MAX_API_JSON_BYTES, MAX_ERROR_BODY_BYTES};
+use crate::url_guard::{format_markdown_link, validate_http_url};
 use anyhow::Result;
 use chrono::Utc;
 use reqwest::Client;
@@ -202,16 +204,8 @@ pub fn render_markdown_report(vault: &PrivacyVault) -> String {
         if f.confidence == Confidence::FalsePositive {
             continue;
         }
-        let prof = if f.url.is_empty() {
-            "-".to_string()
-        } else {
-            format!("[Profile]({})", f.url)
-        };
-        let del = if f.deletion_url.is_empty() {
-            "-".to_string()
-        } else {
-            format!("[Delete]({})", f.deletion_url)
-        };
+        let prof = format_markdown_link("Profile", &f.url);
+        let del = format_markdown_link("Delete", &f.deletion_url);
         md.push_str(&format!(
             "| {} | {} | `{}` | {} ({}) | {} | {} | {} | {} | {} |\n",
             f.confidence.label(),
@@ -264,18 +258,18 @@ pub fn render_html_report(vault: &PrivacyVault) -> String {
             Confidence::Medium => "badge-med",
             _ => "badge-low",
         };
-        let del = match safe_http_href(&f.deletion_url) {
-            None => "<span class=\"muted\">-</span>".to_string(),
-            Some(href) => format!(
+        let del = match validate_http_url(&f.deletion_url) {
+            Err(_) => "<span class=\"muted\">-</span>".to_string(),
+            Ok(href) => format!(
                 "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Delete</a>",
-                html_escape(href)
+                html_escape(&href)
             ),
         };
-        let prof = match safe_http_href(&f.url) {
-            None => "<span class=\"muted\">-</span>".to_string(),
-            Some(href) => format!(
+        let prof = match validate_http_url(&f.url) {
+            Err(_) => "<span class=\"muted\">-</span>".to_string(),
+            Ok(href) => format!(
                 "<a class=\"btn-link\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">Open</a>",
-                html_escape(href)
+                html_escape(&href)
             ),
         };
         rows_html.push_str(&format!(
@@ -391,15 +385,6 @@ function filterRows() {{
         html_escape(&narrative),
         rows_html
     )
-}
-
-fn safe_http_href(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        Some(trimmed)
-    } else {
-        None
-    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -535,11 +520,12 @@ grouped into Immediate Risks, Scrub Before Delete, Easy Wins, and Data Broker/Se
     let resp = req.send().await?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_text_bounded(resp, MAX_ERROR_BODY_BYTES).await;
         anyhow::bail!("AI endpoint returned {code}: {body}");
     }
 
-    let parsed: ChatResp = resp.json().await?;
+    let raw_bytes = read_bytes_strict(resp, MAX_API_JSON_BYTES).await?;
+    let parsed: ChatResp = serde_json::from_slice(&raw_bytes)?;
     let text = parsed
         .choices
         .and_then(|c| c.into_iter().next())
@@ -615,7 +601,70 @@ mod tests {
         let html_xss = render_html_report(&vault);
         assert!(!html_xss.contains("javascript:alert"));
 
+        let md_xss = render_markdown_report(&vault);
+        assert!(!md_xss.contains("javascript:alert"));
+
+        // Verify file:// and malformed URLs are stripped, and valid URLs with parens are escaped
+        vault.findings.push(Finding {
+            id: "paren:wiki:u".into(),
+            kind: FindingKind::WebTrace,
+            identifier: "u".into(),
+            platform: "Wiki".into(),
+            domain: "en.wikipedia.org".into(),
+            url: "https://en.wikipedia.org/wiki/User_(test)".into(),
+            sources: vec!["test".into()],
+            metadata: String::new(),
+            confidence: Confidence::Medium,
+            is_nsfw: false,
+            deletion_url: "file:///etc/passwd".into(),
+            export_url: String::new(),
+            deactivate_url: String::new(),
+            difficulty: "unknown".into(),
+            deletion_notes: String::new(),
+            decision: Decision::Pending,
+            status: ItemStatus::Open,
+            discovered_at: "2026-12-22".into(),
+        });
+        let md_safe = render_markdown_report(&vault);
+        assert!(md_safe.contains("[Profile](https://en.wikipedia.org/wiki/User_%28test%29)"));
+        assert!(!md_safe.contains("file:///etc/passwd"));
+        let html_safe = render_html_report(&vault);
+        assert!(!html_safe.contains("file:///etc/passwd"));
+
         let json = render_json_report(&vault);
         assert!(json.contains("\"generator\": \"FxckPrivicy Guard\""));
+    }
+
+    #[tokio::test]
+    async fn byo_ai_client_allows_localhost_and_caps_oversized_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            // Advertise a body larger than MAX_API_JSON_BYTES
+            let oversize = MAX_API_JSON_BYTES + 1024;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversize}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let vault = PrivacyVault::default();
+        let ai = AiConfig {
+            endpoint: format!("http://{addr}/v1/chat/completions"),
+            model: "local-test".into(),
+            api_key: String::new(),
+        };
+        let err = generate_byo_ai_narrative(&vault, &ai)
+            .await
+            .expect_err("oversized AI response must be rejected");
+        assert!(err.to_string().contains("exceeded limit"));
+        server.await.unwrap();
     }
 }
